@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.spyproject/
+*.npy
+*.npz
+*.h5
+*.mp4
+*.png
