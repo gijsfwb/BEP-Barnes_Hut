@@ -1,0 +1,731 @@
+
+============================================================
+# FILE: Barnes Hut tree visual.py
+============================================================
+
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+
+# Use built-in LaTeX-style fonts (Computer Modern)
+plt.rcParams['mathtext.fontset'] = 'cm'
+plt.rcParams['font.family'] = 'serif'
+
+# 1. Base Class for Particles
+class Particle:
+    def __init__(self, x, y, mass):
+        self.x = x
+        self.y = y
+        self.mass = mass
+
+# 2. Quadtree Data Structure
+class QuadNode:
+    def __init__(self, x_min, y_min, size, depth=0):
+        self.x_min = x_min
+        self.y_min = y_min
+        self.size = size
+        self.depth = depth
+        self.particles = []
+        self.children = []  # Always 0 (leaf) or 4 [NW, NE, SW, SE]
+        self.total_mass = 0.0
+        self.com_x = 0.0
+        self.com_y = 0.0
+        
+        # Plotting coordinates
+        self.plot_x = 0.0
+        self.plot_y = 0.0
+
+    def insert(self, p):
+        if not (self.x_min <= p.x < self.x_min + self.size and 
+                self.y_min <= p.y < self.y_min + self.size):
+            return False
+        self.particles.append(p)
+        return True
+
+    def subdivide_and_compute(self):
+        n_particles = len(self.particles)
+        
+        # Base Case 1: 0 particles -> Empty leaf cell
+        if n_particles == 0:
+            self.total_mass = 0.0
+            return
+            
+        # Compute Total Mass and Center of Mass
+        self.total_mass = sum(p.mass for p in self.particles)
+        self.com_x = sum(p.x * p.mass for p in self.particles) / self.total_mass
+        self.com_y = sum(p.y * p.mass for p in self.particles) / self.total_mass
+        
+        # Base Case 2: Exactly 1 particle -> Leaf cell (True Barnes-Hut stop condition)
+        if n_particles == 1:
+            return
+
+        # Recursive Step: >1 particles -> Always split into 4 quadrants
+        h = self.size / 2.0
+        nw = QuadNode(self.x_min,     self.y_min + h, h, self.depth + 1)
+        ne = QuadNode(self.x_min + h, self.y_min + h, h, self.depth + 1)
+        sw = QuadNode(self.x_min,     self.y_min,     h, self.depth + 1)
+        se = QuadNode(self.x_min + h, self.y_min,     h, self.depth + 1)
+
+        for p in self.particles:
+            if nw.insert(p): continue
+            if ne.insert(p): continue
+            if sw.insert(p): continue
+            if se.insert(p): continue
+
+        self.children = [nw, ne, sw, se]
+        for child in self.children:
+            child.subdivide_and_compute()
+
+# 3. Setup Scene: 9 Bodies (Produces a complete, exact 3-level tree where EVERY body is isolated)
+# Coordinates are chosen so you see depths 1, 2, and 3 clearly without creating 80 overlapping boxes.
+coords_and_masses = [
+    # NW quadrant (3 bodies -> splits to depth 2 & 3)
+    (0.15, 0.85, 1.2), (0.35, 0.82, 0.8), (0.38, 0.62, 1.1),
+    # NE quadrant (1 body -> stops immediately at depth 1!)
+    (0.75, 0.78, 1.4),
+    # SW quadrant (4 bodies in a cluster -> splits down to depth 3)
+    (0.12, 0.14, 0.9), (0.19, 0.21, 0.6), (0.36, 0.15, 1.0), (0.14, 0.38, 0.7),
+    # SE quadrant (1 body -> stops immediately at depth 1!)
+    (0.72, 0.25, 1.3)
+]
+
+particles = [Particle(x, y, m) for x, y, m in coords_and_masses]
+
+root = QuadNode(0.0, 0.0, 1.0)
+for p in particles:
+    root.insert(p)
+root.subdivide_and_compute()
+
+# ==========================================
+# FIGURE 1: Spatial Subdivision (Left Image)
+# ==========================================
+fig1, ax1 = plt.subplots(figsize=(5.5, 5.5))
+ax1.set_xlim(0, 1)
+ax1.set_ylim(0, 1)
+ax1.set_aspect('equal')
+ax1.set_xlabel('$x$', fontsize=14)
+ax1.set_ylabel('$y$', fontsize=14)
+
+def plot_boundary(node, ax):
+    rect = patches.Rectangle((node.x_min, node.y_min), node.size, node.size,
+                             linewidth=1.1, edgecolor='purple', facecolor='none', alpha=0.85)
+    ax.add_patch(rect)
+    # Mark Center of Mass for internal nodes with more than 1 particle
+    if len(node.particles) > 1:
+        ax1.plot(node.com_x, node.com_y, '+', color='crimson', markersize=7, markeredgewidth=1.2, zorder=4)
+    for child in node.children:
+        plot_boundary(child, ax)
+
+plot_boundary(root, ax1)
+ax1.scatter([p.x for p in particles], [p.y for p in particles], 
+            s=[p.mass * 85 for p in particles], c='C0', edgecolors='black', zorder=5)
+
+fig1.savefig('barnes_hut_subdivision.pdf', bbox_inches='tight')
+
+# ==========================================
+# FIGURE 2: Full Exact Tree (Right Image)
+# ==========================================
+leaf_counter = [0]
+max_tree_depth = [0]
+
+def assign_tree_positions(node):
+    node.plot_y = -node.depth * 1.15
+    if node.depth > max_tree_depth[0]:
+        max_tree_depth[0] = node.depth
+    if not node.children:
+        node.plot_x = leaf_counter[0] * 1.0
+        leaf_counter[0] += 1
+    else:
+        for child in node.children:
+            assign_tree_positions(child)
+        # Center parent horizontally above its 4 children
+        node.plot_x = 0.5 * (node.children[0].plot_x + node.children[-1].plot_x)
+
+assign_tree_positions(root)
+
+total_leaves = leaf_counter[0]
+fig2, ax2 = plt.subplots(figsize=(12, 5.5))
+ax2.set_xlim(-0.8, total_leaves - 0.2)
+ax2.set_ylim(-max_tree_depth[0] * 1.15 - 0.5, 0.5)
+ax2.axis('off')
+
+# Explicit data-coordinate box dimensions so text always fits inside
+BOX_W = 0.86
+BOX_H = 0.36
+
+def draw_tree(node):
+    # Draw explicit rectangle in data coordinates
+    if len(node.particles) == 0:
+        label = "$M=0$\n$\\mathrm{empty}$"
+        facecolor, edgecolor, ls, text_color = '#f5f5f5', '#888888', '--', '#555555'
+    elif len(node.particles) == 1:
+        # Leaf with 1 particle (lightly tinted so single-body leaves stand out)
+        label = f"$M={node.total_mass:.1f}$\n$({node.com_x:.2f},{node.com_y:.2f})$"
+        facecolor, edgecolor, ls, text_color = '#eef6fc', 'black', '-', 'black'
+    else:
+        # Internal node (aggregates multiple particles)
+        label = f"$M={node.total_mass:.1f}$\n$({node.com_x:.2f},{node.com_y:.2f})$"
+        facecolor, edgecolor, ls, text_color = 'white', 'black', '-', 'black'
+
+    rect = patches.FancyBboxPatch(
+        (node.plot_x - BOX_W / 2, node.plot_y - BOX_H / 2),
+        BOX_W, BOX_H,
+        boxstyle="round,pad=0.02,rounding_size=0.04",
+        facecolor=facecolor, edgecolor=edgecolor, linestyle=ls, linewidth=0.9, zorder=3
+    )
+    ax2.add_patch(rect)
+
+    # Auto-scale font slightly based on total leaf count so it never overflows BOX_W
+    font_sz = min(7.0, 115.0 / max(total_leaves, 1))
+    ax2.text(node.plot_x, node.plot_y, label, ha='center', va='center',
+             fontsize=font_sz, color=text_color, linespacing=1.15, zorder=4)
+
+    if node.children:
+        quad_labels = ['NW', 'NE', 'SW', 'SE']
+        for i, child in enumerate(node.children):
+            # Connect bottom of parent box to top of child box
+            x0, y0 = node.plot_x, node.plot_y - BOX_H / 2
+            x1, y1 = child.plot_x, child.plot_y + BOX_H / 2
+            ax2.plot([x0, x1], [y0, y1], color='black', lw=0.8, zorder=1)
+            
+            # Place quadrant label (NW, NE, SW, SE) along the connecting line
+            mid_x = 0.38 * x0 + 0.62 * x1
+            mid_y = 0.38 * y0 + 0.62 * y1
+            ax2.text(mid_x, mid_y, quad_labels[i], fontsize=font_sz * 0.85,
+                     ha='center', va='center',
+                     bbox=dict(boxstyle='square,pad=0.04', facecolor='white', edgecolor='none'), zorder=2)
+            
+            draw_tree(child)
+
+draw_tree(root)
+fig2.savefig('barnes_hut_tree.pdf', bbox_inches='tight')
+
+plt.show()
+print(f"Done! Tree has {total_leaves} leaf boxes across {max_tree_depth[0]} levels.")
+
+============================================================
+# FILE: barnes_hut_1.py
+============================================================
+
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import math
+import random
+
+G = 1.0
+SOFTENING = 0.1
+
+class Body:
+    def __init__(self, x, y, mass, vx=0.0, vy=0.0):
+        self.x = x
+        self.y = y
+        self.mass = mass
+        self.vx = vx
+        self.vy = vy
+        self.fx = 0.0
+        self.fy = 0.0
+        self.pe = 0.0  # Gravitational potential energy of this body
+
+    def reset_force(self):
+        self.fx = 0.0
+        self.fy = 0.0
+        self.pe = 0.0
+
+    def update(self, dt):
+        """Semi-implicit Euler integration (updates velocity first, then position)."""
+        ax = self.fx / self.mass
+        ay = self.fy / self.mass
+        self.vx += ax * dt
+        self.vy += ay * dt
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+
+
+class QuadNode:
+    def __init__(self, x, y, size):
+        self.x = x
+        self.y = y
+        self.size = size
+        self.mass = 0.0
+        self.cm_x = 0.0
+        self.cm_y = 0.0
+        self.body = None
+        self.children = []
+
+    def is_leaf(self):
+        return len(self.children) == 0
+
+    def insert(self, body):
+        if self.body is None and self.is_leaf():
+            self.body = body
+            self.mass = body.mass
+            self.cm_x = body.x
+            self.cm_y = body.y
+            return
+
+        new_mass = self.mass + body.mass
+        self.cm_x = (self.cm_x * self.mass + body.x * body.mass) / new_mass
+        self.cm_y = (self.cm_y * self.mass + body.y * body.mass) / new_mass
+        self.mass = new_mass
+
+        if self.is_leaf():
+            if self.size < 1e-4:
+                return 
+            
+            self._subdivide()
+            old_body = self.body
+            self.body = None
+            self._insert_into_child(old_body)
+
+        self._insert_into_child(body)
+
+    def _subdivide(self):
+        q_size = self.size / 2.0
+        offset = q_size / 2.0
+        self.children = [
+            QuadNode(self.x - offset, self.y + offset, q_size),
+            QuadNode(self.x + offset, self.y + offset, q_size),
+            QuadNode(self.x - offset, self.y - offset, q_size),
+            QuadNode(self.x + offset, self.y - offset, q_size)
+        ]
+
+    def _insert_into_child(self, body):
+        if body.x < self.x:
+            if body.y > self.y:
+                self.children[0].insert(body)
+            else:
+                self.children[2].insert(body)
+        else:
+            if body.y > self.y:
+                self.children[1].insert(body)
+            else:
+                self.children[3].insert(body)
+
+
+def calculate_force(node, body, theta=0.5):
+    """Recursively calculates both force and potential energy via the QuadTree."""
+    if node.mass == 0:
+        return
+
+    dx = node.cm_x - body.x
+    dy = node.cm_y - body.y
+    dist_sq = dx**2 + dy**2 + SOFTENING**2
+    dist = math.sqrt(dist_sq)
+
+    if node.is_leaf():
+        if node.body is not body:
+            f = (G * body.mass * node.mass) / dist_sq
+            body.fx += f * (dx / dist)
+            body.fy += f * (dy / dist)
+            body.pe += -G * body.mass * node.mass / dist
+    else:
+        if (node.size / dist) < theta:
+            f = (G * body.mass * node.mass) / dist_sq
+            body.fx += f * (dx / dist)
+            body.fy += f * (dy / dist)
+            body.pe += -G * body.mass * node.mass / dist
+        else:
+            for child in node.children:
+                calculate_force(child, body, theta)
+
+
+def calculate_physics(bodies):
+    """Calculates total momentum magnitude, kinetic energy, and potential energy."""
+    px = sum(b.mass * b.vx for b in bodies)
+    py = sum(b.mass * b.vy for b in bodies)
+    p_mag = math.sqrt(px**2 + py**2)
+
+    ke = sum(0.5 * b.mass * (b.vx**2 + b.vy**2) for b in bodies)
+    # Divide by 2 because each pair interaction is counted twice across all bodies
+    pe = 0.5 * sum(b.pe for b in bodies)
+
+    return p_mag, ke, pe
+
+
+if __name__ == "__main__":
+    NUM_BODIES = 3000
+    THETA = 0.5
+    DT = 0.01
+    STEPS = 1000
+    BLACK_HOLE_MASS = 5000.0
+
+    random.seed(42)
+    bodies = []
+    
+    # 1. Central Black Hole
+    bodies.append(Body(50.0, 50.0, BLACK_HOLE_MASS, 0.0, 0.0))
+
+    # 2. Orbiting Stars
+    for _ in range(NUM_BODIES - 1):
+        angle = random.uniform(0, 2 * math.pi)
+        dist = random.uniform(10, 45)
+        
+        x = 50.0 + math.cos(angle) * dist
+        y = 50.0 + math.sin(angle) * dist
+        mass = random.uniform(0.1, 2.0)
+
+        v_mag = math.sqrt(G * BLACK_HOLE_MASS / dist)
+        vx = -math.sin(angle) * v_mag
+        vy = math.cos(angle) * v_mag
+
+        bodies.append(Body(x, y, mass, vx, vy))
+
+    # Balance the Black Hole's initial velocity so net system momentum starts at 0.0
+    total_px = sum(b.mass * b.vx for b in bodies[1:])
+    total_py = sum(b.mass * b.vy for b in bodies[1:])
+    bodies[0].vx = -total_px / BLACK_HOLE_MASS
+    bodies[0].vy = -total_py / BLACK_HOLE_MASS
+
+    # Setup plot
+    fig, ax = plt.subplots(figsize=(8, 8))
+    fig.patch.set_facecolor('black')
+    ax.set_facecolor('black')
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 100)
+
+    sizes = [3 if b.mass < 1000 else 150 for b in bodies]
+    colors = ['white' if b.mass < 1000 else 'orange' for b in bodies]
+    scatter = ax.scatter([b.x for b in bodies], [b.y for b in bodies], 
+                         s=sizes, c=colors, alpha=0.8)
+
+    info_text = ax.text(0.02, 0.98, '', transform=ax.transAxes, color='cyan', 
+                        fontsize=10, verticalalignment='top', fontfamily='monospace')
+
+    def animate(frame):
+        # 1. Build the dynamic QuadTree
+        min_x = min(b.x for b in bodies)
+        max_x = max(b.x for b in bodies)
+        min_y = min(b.y for b in bodies)
+        max_y = max(b.y for b in bodies)
+
+        cx = (min_x + max_x) / 2.0
+        cy = (min_y + max_y) / 2.0
+        size = max(max_x - min_x, max_y - min_y) + 1.0
+
+        root = QuadNode(cx, cy, size)
+        for b in bodies:
+            root.insert(b)
+
+        # 2. Calculate forces and potential energy
+        for b in bodies:
+            b.reset_force()
+            calculate_force(root, b, THETA)
+
+        # 3. Update positions and velocities
+        for b in bodies:
+            b.update(DT)
+
+        # 4. Compute conservation metrics
+        p_mag, ke, pe = calculate_physics(bodies)
+        total_energy = ke + pe
+
+        # 5. Update visuals
+        ax.set_title(f"Barnes-Hut N-Body (Step {frame})", color="white")
+        scatter.set_offsets([[b.x, b.y] for b in bodies])
+        
+        info_text.set_text(
+            f"Step      : {frame}\n"
+            f"Momentum  : {p_mag:.4e}\n"
+            f"Kinetic E : {ke:.4e}\n"
+            f"Potential : {pe:.4e}\n"
+            f"Total E   : {total_energy:.4e}"
+        )
+        return scatter, info_text
+
+    ani = animation.FuncAnimation(fig, animate, frames=STEPS, interval=20, repeat=False)
+    plt.show()
+
+============================================================
+# FILE: barnes_hut_2.py
+============================================================
+
+import numpy as np
+# Variables
+dt = 0.01
+timesteps = 100
+theta = 0.5
+num_bodies = 100
+G = 1
+
+
+# Initial position
+positions = np.random.rand(num_bodies,2) * 100
+velocities = np.random.rand(num_bodies,2) * 100
+accelerations = np.zeros((num_bodies,2))
+masses = np.ones(num_bodies)
+ax = np.zeros(num_bodies)
+ay = np.zeros(num_bodies)
+
+
+# Tree indices for legibility
+MASS_IDX = 0
+COM_X_IDX = 1
+COM_Y_IDX = 2
+CHILD_0_IDX = 3  # NW
+CHILD_1_IDX = 4  # NE
+CHILD_2_IDX = 5  # SW
+CHILD_3_IDX = 6  # SE
+
+
+def create_quadtree(positions,masses):
+    '''
+    Creates a flat tree, a matrix where every row is a node that contains íts
+    mass, center of mass and pointers to its children
+    '''
+    
+    
+    
+    # Initialize tree with pessimistic node count estimate
+    # For random bodies, tree size ~1.7N (should figure out why)
+    # -1 in child index when child does not exist
+    
+    max_nodes = num_bodies * 3
+    tree = np.zeros((max_nodes, 7))
+    tree[:, CHILD_0_IDX:] = -1
+    
+    node_counter = 1  # root node is index 0
+    
+    
+    # Manual stack to reduce python overhead
+    # Stack consists of: (node_index, particle_indices, center_x, center_y, size, current depth)
+    root_bodies = np.arange(num_bodies)
+    root_cx = min_x + size / 2
+    root_cy = min_y + size / 2
+    
+    stack = [(0, root_bodies, root_cx, root_cy, size, 0)]
+    
+    while stack:
+        #pop off part of the stack to work with this loop
+        node_idx, b_indices, cx, cy, s, depth = stack.pop()
+        if len(b_indices) == 0:
+            continue
+        
+        # Total mass and center of mass for this node
+        node_masses = masses[b_indices]
+        total_mass = np.sum(node_masses)
+        if total_mass > 0:
+            com_x = np.sum(positions[b_indices, 0] * node_masses) / total_mass
+            com_y = np.sum(positions[b_indices, 1] * node_masses) / total_mass
+        else:
+            com_x, com_y = cx, cy
+        
+        tree[node_idx, MASS_IDX] = total_mass
+        tree[node_idx, COM_X_IDX] = com_x
+        tree[node_idx, COM_Y_IDX] = com_y
+    
+        # Stop condition
+        if len(b_indices) <= 1:
+            continue
+        
+        
+        # Assign bodies to subdivided quadrants
+        b_pos = positions[b_indices]
+        
+        # Boolean masks (Fast NumPy vectorization)
+        west = b_pos[:, 0] < cx
+        north = b_pos[:, 1] < cy
+        masks = [
+            west & north,   # 0: NW
+            ~west & north,  # 1: NE
+            west & ~north,  # 2: SW
+            ~west & ~north  # 3: SE
+        ]
+        
+        #Sub quadrant size and positions
+        sub_size = s / 2
+        offsets = [
+            (-sub_size/2, -sub_size/2), # NW
+            (sub_size/2, -sub_size/2),  # NE
+            (-sub_size/2, sub_size/2),  # SW
+            (sub_size/2, sub_size/2)    # SE
+        ]
+        
+        #Enumerate over child nodes and bodies
+        for i, mask in enumerate(masks):
+            sub_b_indices = b_indices[mask]
+            
+            if len(sub_b_indices) > 0:
+                child_idx = node_counter
+                node_counter += 1
+                
+                # Put child node index pointer in parent node
+                tree[node_idx, CHILD_0_IDX + i] = child_idx
+                
+                # calculate new node center
+                sub_cx = cx + offsets[i][0]
+                sub_cy = cy + offsets[i][1]
+                
+                # Push to stack
+                stack.append((child_idx, sub_b_indices, sub_cx, sub_cy, sub_size, depth + 1))
+            
+            
+            
+            
+    return tree[:node_counter]
+
+def get_accelerations(tree, positions, masses, size, theta, G = 1.0, softening=1e-9):
+    num_bodies = len(positions)
+    accel = np.zeros((num_bodies, 2))
+    
+    for body in range(num_bodies):
+        body_pos = positions[body]
+        stack = [(0, 1)]  # Start with root node (index 0, depth 1)
+        
+        while stack:
+            node_idx, depth = stack.pop()
+            node = tree[node_idx]
+            
+            # Get the node center of mass
+            node_com = node[COM_X_IDX:COM_Y_IDX+1]
+            
+            # Calculate distance between bodies
+            disp = node_com - body_pos
+            dist = np.linalg.norm(disp)
+            
+            # eliminate self acceleration
+            # This doesn't always work if theta > 1/sqrt(2). If theta > 1/sqrt(2) becomes necessary, fix this
+            if dist < 1e-10:
+                continue
+                
+            # Multipole acceptance criterion
+            if (size / 2**depth) / dist < theta:
+                # Calculate acceleration
+                inv_dist3 = 1.0 / (dist**2 + softening**2)**1.5
+                accel[body] += G * node[MASS_IDX] * disp * inv_dist3
+                
+            else:
+                # Add children to stack
+                for child_col in [CHILD_0_IDX, CHILD_1_IDX, CHILD_2_IDX, CHILD_3_IDX]:
+                    child_idx = int(node[child_col])
+                    if child_idx != -1:  # Only push if child exists
+                        stack.append((child_idx, depth + 1))
+                        
+    return accel
+
+
+
+
+if __name__ == "__main__":
+    #Calculation loop    
+    for i in range(timesteps):
+        
+        #Find plane bounds
+        min_x, min_y = np.min(positions, axis=0)
+        max_x, max_y = np.max(positions, axis=0)
+        size = max(max_x - min_x, max_y - min_y)
+        
+        #Update quadtree and accelerations
+        tree = create_quadtree(positions, masses)
+        accelerations = get_accelerations(tree, positions, masses, size, theta, G)
+        
+        #Forward euler integration
+        velocities += accelerations * dt
+        positions += velocities * dt
+
+
+
+
+
+============================================================
+# FILE: brute_force_1.py
+============================================================
+
+import numpy as np
+
+
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+
+NUM_BODIES = 3000
+G = 1.0
+SOFTENING = 0.1
+DT = 0.01
+STEPS = 5000
+BLACK_HOLE_MASS = 5000.0
+
+
+np.random.seed(42)
+pos = np.zeros((NUM_BODIES, 2))
+vel = np.zeros((NUM_BODIES, 2))
+mass = np.zeros((NUM_BODIES, 1))
+
+pos[0] = [50.0, 50.0]
+vel[0] = [0.0, 0.0]
+mass[0, 0] = BLACK_HOLE_MASS
+
+angles = np.random.uniform(0, 2 * np.pi, NUM_BODIES - 1)
+dists = np.random.uniform(10, 45, NUM_BODIES - 1)
+
+pos[1:, 0] = 50.0 + np.cos(angles) * dists
+pos[1:, 1] = 50.0 + np.sin(angles) * dists
+mass[1:, 0] = np.random.uniform(0.1, 2.0, NUM_BODIES - 1)
+
+v_mag = np.sqrt(G * BLACK_HOLE_MASS / dists)
+vel[1:, 0] = -np.sin(angles) * v_mag
+vel[1:, 1] = np.cos(angles) * v_mag
+
+fig, ax = plt.subplots(figsize=(8, 8))
+fig.patch.set_facecolor('black')
+ax.set_facecolor('black')
+
+sizes = np.where(mass.flatten() < 1000, 3, 150)
+colors = np.where(mass.flatten() < 1000, 'white', 'orange')
+scatter = ax.scatter([], [], s=[], c=[], alpha=0.8)
+
+info_text = ax.text(0.02, 0.98, '', transform=ax.transAxes, color='cyan', 
+                    fontsize=10, verticalalignment='top', fontfamily='monospace')
+
+def calculate_physics(pos, vel, mass):
+    momentum = np.sum(mass * vel, axis=0)
+    p_mag = np.linalg.norm(momentum)
+    ke = 0.5 * np.sum(mass * np.sum(vel**2, axis=1, keepdims=True))
+    diff = pos[:, np.newaxis, :] - pos[np.newaxis, :, :]
+    r2 = np.sum(diff**2, axis=-1) + SOFTENING**2
+    r = np.sqrt(r2)
+    U_matrix = -G * np.dot(mass, mass.T) / r
+    np.fill_diagonal(U_matrix, 0)
+    pe = 0.5 * np.sum(U_matrix)
+    return p_mag, ke, pe
+
+def get_accelerations(pos, mass):
+    diff = pos[:, np.newaxis, :] - pos[np.newaxis, :, :]
+    r2 = np.sum(diff**2, axis=-1) + SOFTENING**2
+    r = np.sqrt(r2)
+    f_mag = G * mass.T / (r2 * r)
+    np.fill_diagonal(f_mag, 0)
+    return np.sum(-diff * f_mag[..., np.newaxis], axis=1)
+
+acc = get_accelerations(pos, mass)
+
+def animate(frame):
+    global pos, vel, acc
+    
+    for _ in range(5):
+        pos += vel * DT + 0.5 * acc * (DT**2)
+        new_acc = get_accelerations(pos, mass)
+        vel += 0.5 * (acc + new_acc) * DT
+        acc = new_acc
+    
+    p_mag, ke, pe = calculate_physics(pos, vel, mass)
+    total_energy = ke + pe
+    
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 100)
+    ax.set_title(f"Velocity Verlet N-Body (Frame {frame})", color="white")
+    
+    scatter.set_offsets(pos)
+    scatter.set_sizes(sizes)
+    scatter.set_color(colors)
+    
+    info_text.set_text(
+        f"Frame     : {frame}\n"
+        f"Momentum  : {p_mag:.4e}\n"
+        f"Kinetic E : {ke:.4e}\n"
+        f"Potential : {pe:.4e}\n"
+        f"Total E   : {total_energy:.4e}"
+    )
+    return scatter, info_text
+
+ani = animation.FuncAnimation(fig, animate, frames=STEPS, interval=20, repeat=False)
+plt.show()
