@@ -4,7 +4,7 @@ dt = 0.01
 timesteps = 100
 theta = 0.5
 num_bodies = 100
-G = 2
+G = 1
 
 
 # Initial position
