@@ -1,6 +1,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
+from numba import njit, prange
 
 # Simulation Parameters
 NUM_BODIES = 3000
@@ -21,6 +22,7 @@ CHILD_2_IDX = 5  # SW
 CHILD_3_IDX = 6  # SE
 
 
+@njit
 def create_quadtree(positions, masses, min_x, min_y, size):
     """
     Creates a flat quadtree matrix where every row is a node containing:
@@ -28,134 +30,217 @@ def create_quadtree(positions, masses, min_x, min_y, size):
     """
     num_bodies = len(positions)
     max_nodes = num_bodies * 8
-    tree = np.zeros((max_nodes, 7))
-    tree[:, CHILD_0_IDX:] = -1
+    tree = np.zeros((max_nodes, 7), dtype=np.float64)
+    tree[:, CHILD_0_IDX:] = -1.0
 
     node_counter = 1  # Root node is index 0
 
-    root_bodies = np.arange(num_bodies)
-    root_cx = min_x + size / 2.0
-    root_cy = min_y + size / 2.0
+    # Contiguous index buffer and scratch space for quadrant partitioning
+    body_indices = np.arange(num_bodies, dtype=np.int64)
+    scratch_indices = np.empty(num_bodies, dtype=np.int64)
+    quad_codes = np.empty(num_bodies, dtype=np.int64)
 
-    # Stack elements: (node_index, particle_indices, center_x, center_y, size, depth)
-    stack = [(0, root_bodies, root_cx, root_cy, size, 0)]
+    # Pre-allocated explicit stack arrays for Numba nopython mode
+    max_stack = 1024
+    stack_node = np.empty(max_stack, dtype=np.int64)
+    stack_start = np.empty(max_stack, dtype=np.int64)
+    stack_end = np.empty(max_stack, dtype=np.int64)
+    stack_cx = np.empty(max_stack, dtype=np.float64)
+    stack_cy = np.empty(max_stack, dtype=np.float64)
+    stack_size = np.empty(max_stack, dtype=np.float64)
+    stack_depth = np.empty(max_stack, dtype=np.int64)
 
-    while stack:
-        node_idx, b_indices, cx, cy, s, depth = stack.pop()
-        if len(b_indices) == 0:
+    # Push root node onto stack
+    sp = 0
+    stack_node[sp] = 0
+    stack_start[sp] = 0
+    stack_end[sp] = num_bodies
+    stack_cx[sp] = min_x + size / 2.0
+    stack_cy[sp] = min_y + size / 2.0
+    stack_size[sp] = size
+    stack_depth[sp] = 0
+    sp += 1
+
+    while sp > 0:
+        sp -= 1
+        node_idx = stack_node[sp]
+        start = stack_start[sp]
+        end = stack_end[sp]
+        cx = stack_cx[sp]
+        cy = stack_cy[sp]
+        s = stack_size[sp]
+        depth = stack_depth[sp]
+
+        count = end - start
+        if count <= 0:
             continue
 
-        # Total mass and center of mass for this node
-        node_masses = masses[b_indices]
-        total_mass = np.sum(node_masses)
-        if total_mass > 0:
-            com_x = np.sum(positions[b_indices, 0] * node_masses) / total_mass
-            com_y = np.sum(positions[b_indices, 1] * node_masses) / total_mass
+        # Compute total mass and center of mass for this node
+        total_mass = 0.0
+        wx = 0.0
+        wy = 0.0
+        for k in range(start, end):
+            b = body_indices[k]
+            m = masses[b]
+            total_mass += m
+            wx += positions[b, 0] * m
+            wy += positions[b, 1] * m
+
+        if total_mass > 0.0:
+            com_x = wx / total_mass
+            com_y = wy / total_mass
         else:
-            com_x, com_y = cx, cy
+            com_x = cx
+            com_y = cy
 
         tree[node_idx, MASS_IDX] = total_mass
         tree[node_idx, COM_X_IDX] = com_x
         tree[node_idx, COM_Y_IDX] = com_y
 
         # Stop condition: leaf node (1 body) or max depth reached
-        if len(b_indices) <= 1 or depth >= 40:
+        if count <= 1 or depth >= 40:
             continue
 
-        # Assign bodies to subdivided quadrants
-        b_pos = positions[b_indices]
+        # Classify bodies into 4 quadrants:
+        # 0: x < cx, y < cy | 1: x >= cx, y < cy | 2: x < cx, y >= cy | 3: x >= cx, y >= cy
+        counts = np.zeros(4, dtype=np.int64)
+        for k in range(start, end):
+            b = body_indices[k]
+            east = 1 if positions[b, 0] >= cx else 0
+            south = 2 if positions[b, 1] >= cy else 0
+            q = east + south
+            quad_codes[k] = q
+            counts[q] += 1
 
-        # Boolean masks (Note: 'north' here corresponds to y < cy)
-        west = b_pos[:, 0] < cx
-        north = b_pos[:, 1] < cy
-        masks = [
-            west & north,   # 0: y < cy, x < cx
-            ~west & north,  # 1: y < cy, x >= cx
-            west & ~north,  # 2: y >= cy, x < cx
-            ~west & ~north  # 3: y >= cy, x >= cx
-        ]
+        # Compute sub-range offsets inside [start, end)
+        q_starts = np.empty(4, dtype=np.int64)
+        q_cursors = np.empty(4, dtype=np.int64)
+        curr = start
+        for q in range(4):
+            q_starts[q] = curr
+            q_cursors[q] = curr
+            curr += counts[q]
+
+        # Group body indices by quadrant into scratch_indices, then copy back
+        for k in range(start, end):
+            q = quad_codes[k]
+            scratch_indices[q_cursors[q]] = body_indices[k]
+            q_cursors[q] += 1
+
+        for k in range(start, end):
+            body_indices[k] = scratch_indices[k]
 
         sub_size = s / 2.0
-        offsets = [
-            (-sub_size / 2.0, -sub_size / 2.0),
-            (sub_size / 2.0, -sub_size / 2.0),
-            (-sub_size / 2.0, sub_size / 2.0),
-            (sub_size / 2.0, sub_size / 2.0)
-        ]
+        quarter = sub_size / 2.0
 
-        for i, mask in enumerate(masks):
-            sub_b_indices = b_indices[mask]
-
-            if len(sub_b_indices) > 0:
+        for q in range(4):
+            if counts[q] > 0:
                 child_idx = node_counter
                 node_counter += 1
+                tree[node_idx, CHILD_0_IDX + q] = float(child_idx)
 
-                tree[node_idx, CHILD_0_IDX + i] = child_idx
+                ox = quarter if (q & 1) else -quarter
+                oy = quarter if (q & 2) else -quarter
 
-                sub_cx = cx + offsets[i][0]
-                sub_cy = cy + offsets[i][1]
-
-                stack.append((child_idx, sub_b_indices, sub_cx, sub_cy, sub_size, depth + 1))
+                stack_node[sp] = child_idx
+                stack_start[sp] = q_starts[q]
+                stack_end[sp] = q_starts[q] + counts[q]
+                stack_cx[sp] = cx + ox
+                stack_cy[sp] = cy + oy
+                stack_size[sp] = sub_size
+                stack_depth[sp] = depth + 1
+                sp += 1
 
     return tree[:node_counter]
 
 
+@njit(parallel=True)
 def get_accelerations_and_pe(tree, positions, masses, size, theta, G=1.0, softening=0.1):
     """
-    Traverses the flat quadtree using an explicit stack to compute
-    accelerations and gravitational potential energy for each body.
+    Traverses the flat quadtree in parallel using thread-local array stacks
+    to compute accelerations and gravitational potential energy for each body.
     """
     num_bodies = len(positions)
-    accel = np.zeros((num_bodies, 2))
-    pe_per_body = np.zeros(num_bodies)
+    accel = np.zeros((num_bodies, 2), dtype=np.float64)
+    pe_per_body = np.zeros(num_bodies, dtype=np.float64)
+    soft_sq = softening * softening
 
-    for body in range(num_bodies):
-        body_pos = positions[body]
+    for body in prange(num_bodies):
+        bx = positions[body, 0]
+        by = positions[body, 1]
         body_mass = masses[body]
-        stack = [(0, 0)]  # Start with root node (index 0, depth 0)
 
-        while stack:
-            node_idx, depth = stack.pop()
-            node = tree[node_idx]
+        ax_b = 0.0
+        ay_b = 0.0
+        pe_b = 0.0
 
-            dx = node[COM_X_IDX] - body_pos[0]
-            dy = node[COM_Y_IDX] - body_pos[1]
+        # Thread-local fixed-size stacks (max depth 40 * 3 siblings < 256)
+        stack_node = np.empty(256, dtype=np.int64)
+        stack_depth = np.empty(256, dtype=np.int64)
+
+        sp = 0
+        stack_node[sp] = 0
+        stack_depth[sp] = 0
+        sp += 1
+
+        while sp > 0:
+            sp -= 1
+            node_idx = stack_node[sp]
+            depth = stack_depth[sp]
+
+            node_mass = tree[node_idx, MASS_IDX]
+            dx = tree[node_idx, COM_X_IDX] - bx
+            dy = tree[node_idx, COM_Y_IDX] - by
             r2_unsoft = dx * dx + dy * dy
 
-            # Check if this node is a leaf (no children exist)
-            is_leaf = (
-                node[CHILD_0_IDX] == -1 and
-                node[CHILD_1_IDX] == -1 and
-                node[CHILD_2_IDX] == -1 and
-                node[CHILD_3_IDX] == -1
-            )
+            c0 = int(tree[node_idx, CHILD_0_IDX])
+            c1 = int(tree[node_idx, CHILD_1_IDX])
+            c2 = int(tree[node_idx, CHILD_2_IDX])
+            c3 = int(tree[node_idx, CHILD_3_IDX])
 
-            dist_sq = r2_unsoft + softening**2
+            is_leaf = (c0 == -1) and (c1 == -1) and (c2 == -1) and (c3 == -1)
+
+            dist_sq = r2_unsoft + soft_sq
             dist = np.sqrt(dist_sq)
 
             if is_leaf:
-                # Eliminate self-interaction on leaf nodes
                 if r2_unsoft > 1e-16:
                     inv_dist3 = 1.0 / (dist_sq * dist)
-                    f_acc = G * node[MASS_IDX] * inv_dist3
-                    accel[body, 0] += f_acc * dx
-                    accel[body, 1] += f_acc * dy
-                    pe_per_body[body] += -G * body_mass * node[MASS_IDX] / dist
+                    f_acc = G * node_mass * inv_dist3
+                    ax_b += f_acc * dx
+                    ay_b += f_acc * dy
+                    pe_b += -G * body_mass * node_mass / dist
             else:
-                # Multipole Acceptance Criterion (MAC)
-                if (size / (2.0**depth)) / dist < theta:
+                node_width = size / (2.0 ** depth)
+                if (node_width / dist) < theta:
                     inv_dist3 = 1.0 / (dist_sq * dist)
-                    f_acc = G * node[MASS_IDX] * inv_dist3
-                    accel[body, 0] += f_acc * dx
-                    accel[body, 1] += f_acc * dy
-                    pe_per_body[body] += -G * body_mass * node[MASS_IDX] / dist
+                    f_acc = G * node_mass * inv_dist3
+                    ax_b += f_acc * dx
+                    ay_b += f_acc * dy
+                    pe_b += -G * body_mass * node_mass / dist
                 else:
-                    for child_col in (CHILD_0_IDX, CHILD_1_IDX, CHILD_2_IDX, CHILD_3_IDX):
-                        child_idx = int(node[child_col])
-                        if child_idx != -1:
-                            stack.append((child_idx, depth + 1))
+                    next_depth = depth + 1
+                    if c0 != -1:
+                        stack_node[sp] = c0
+                        stack_depth[sp] = next_depth
+                        sp += 1
+                    if c1 != -1:
+                        stack_node[sp] = c1
+                        stack_depth[sp] = next_depth
+                        sp += 1
+                    if c2 != -1:
+                        stack_node[sp] = c2
+                        stack_depth[sp] = next_depth
+                        sp += 1
+                    if c3 != -1:
+                        stack_node[sp] = c3
+                        stack_depth[sp] = next_depth
+                        sp += 1
 
-    # Divide total PE by 2 because pairwise interactions are double-counted
+        accel[body, 0] = ax_b
+        accel[body, 1] = ay_b
+        pe_per_body[body] = pe_b
+
     total_pe = 0.5 * np.sum(pe_per_body)
     return accel, total_pe
 
@@ -171,9 +256,9 @@ def calculate_physics(velocities, masses, pe):
 if __name__ == "__main__":
     # Initial Body Setup (matches barnes_hut_1.py and brute_force_1.py)
     np.random.seed(42)
-    positions = np.zeros((NUM_BODIES, 2))
-    velocities = np.zeros((NUM_BODIES, 2))
-    masses = np.zeros(NUM_BODIES)
+    positions = np.zeros((NUM_BODIES, 2), dtype=np.float64)
+    velocities = np.zeros((NUM_BODIES, 2), dtype=np.float64)
+    masses = np.zeros(NUM_BODIES, dtype=np.float64)
 
     # 1. Central Black Hole
     positions[0] = [50.0, 50.0]
@@ -195,6 +280,13 @@ if __name__ == "__main__":
     # Balance the Black Hole's initial velocity so net system momentum starts at 0.0
     total_p = np.sum(masses[1:, np.newaxis] * velocities[1:], axis=0)
     velocities[0] = -total_p / BLACK_HOLE_MASS
+
+    # Warm-up call to trigger Numba JIT compilation before animation starts
+    min_x, min_y = np.min(positions, axis=0)
+    max_x, max_y = np.max(positions, axis=0)
+    init_size = max(max_x - min_x, max_y - min_y) + 1.0
+    _tree = create_quadtree(positions, masses, min_x, min_y, init_size)
+    _ = get_accelerations_and_pe(_tree, positions, masses, init_size, THETA, G, SOFTENING)
 
     # Setup plot
     fig, ax = plt.subplots(figsize=(8, 8))
