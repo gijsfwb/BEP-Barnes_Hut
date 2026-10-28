@@ -1,10 +1,10 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
-from numba import njit, prange
+from numba import njit
 
 # Simulation Parameters
-NUM_BODIES = 3000
+NUM_BODIES = 1000
 THETA = 0.5
 DT = 0.01
 STEPS = 1000
@@ -154,7 +154,7 @@ def create_quadtree(positions, masses, min_x, min_y, size):
     return tree[:node_counter]
 
 
-@njit(parallel=True)
+@njit
 def get_accelerations_and_pe(tree, positions, masses, size, theta, G=1.0, softening=0.1):
     """
     Traverses the flat quadtree in parallel using thread-local array stacks
@@ -165,7 +165,7 @@ def get_accelerations_and_pe(tree, positions, masses, size, theta, G=1.0, soften
     pe_per_body = np.zeros(num_bodies, dtype=np.float64)
     soft_sq = softening * softening
 
-    for body in prange(num_bodies):
+    for body in range(num_bodies):
         bx = positions[body, 0]
         by = positions[body, 1]
         body_mass = masses[body]
