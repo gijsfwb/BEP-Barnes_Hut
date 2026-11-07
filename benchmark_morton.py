@@ -7,7 +7,7 @@ from barnes_hut_2 import (
     create_quadtree as bh2_create_quadtree,
     get_accelerations_and_pe as bh2_get_accel_and_pe
 )
-from barnes_hut_morton_curve import (
+from barnes_hut_morton_optimized import (
     sort_bodies_by_morton,
     create_quadtree as morton_create_quadtree,
     get_accelerations_and_pe as morton_get_accel_and_pe

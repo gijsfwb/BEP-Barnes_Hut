@@ -22,9 +22,15 @@ SKIP_IDX = 4     # Index of the next node in pre-order if this subtree is skippe
 
 @njit
 def _expand_bits_31(v):
-    """Interleaves 0s between the lower 31 bits of v in O(1) operations."""
+    """
+    Spreads the lower 31 bits of a 64-bit integer `v` so that there is
+    one 0 bit between each original bit (occupying even bit positions 0, 2, ..., 60).
+    Uses O(1) parallel bitwise magic masks.
+    """
+    # Remove the first 33 bits
     v = v & 0x000000007FFFFFFF
-    v = (v | (v << 16)) & 0x0000FFFF0000FFFF
+    # Magic masks to interleave zeroes
+    v = (v | (v << 16)) & 0x0000FFFF0000FFFF 
     v = (v | (v << 8))  & 0x00FF00FF00FF00FF
     v = (v | (v << 4))  & 0x0F0F0F0F0F0F0F0F
     v = (v | (v << 2))  & 0x3333333333333333
