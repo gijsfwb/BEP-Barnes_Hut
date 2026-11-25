@@ -58,7 +58,7 @@ for idx, k in enumerate(range(1, 5)):
 
     # Cell centers in [0, 1]^2 with y inverted so row 0 is at the top (literal Z)
     x = (ix + 0.5) / n
-    y = (iy + 0.5) / n
+    y = 1 - (iy + 0.5) / n
 
     ax.plot(
         x, y,
@@ -100,7 +100,7 @@ fig2, ax2 = plt.subplots(figsize=(6.2, 5.4))
 im = ax2.imshow(
     morton_norm,
     cmap='coolwarm',
-    origin='lower',
+    origin='upper',
     extent=[0.0, 1.0, 0.0, 1.0],
     interpolation='nearest',
     vmin=0.0,
