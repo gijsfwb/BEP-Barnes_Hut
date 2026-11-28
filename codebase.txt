@@ -1438,6 +1438,314 @@ if __name__ == "__main__":
     plt.show()
 
 ============================================================
+# FILE: Benchmark scripts/morton_hilbert_benchmark.py
+============================================================
+
+import os
+import sys
+import time
+import numpy as np
+import matplotlib.pyplot as plt
+
+# Ensure 'Simulation scripts' is on sys.path regardless of working directory
+_current_dir = os.path.dirname(os.path.abspath(__file__))
+_candidate_sim_dirs = [
+    os.path.join(os.path.dirname(_current_dir), "Simulation scripts"),
+    os.path.join(_current_dir, "Simulation scripts"),
+    os.path.abspath("Simulation scripts"),
+]
+for _sim_dir in _candidate_sim_dirs:
+    if os.path.isdir(_sim_dir) and _sim_dir not in sys.path:
+        sys.path.insert(0, _sim_dir)
+        break
+
+# 1. Baseline: Original Flat-Array Barnes-Hut (no space-filling curve)
+from barnes_hut_2 import (
+    create_quadtree as bh2_create_quadtree,
+    get_accelerations_and_pe as bh2_get_accel_and_pe,
+)
+
+# 2. Morton-Optimized Barnes-Hut (Z-order pre-order tree + skip-pointer traversal)
+from barnes_hut_morton_optimized import (
+    compute_morton_codes as mo_compute_codes,
+    sort_bodies_by_morton as mo_sort_bodies,
+    create_quadtree_morton as mo_create_quadtree,
+    get_accelerations_and_pe as mo_get_accel_and_pe,
+)
+
+# 3. Hilbert-Optimized Barnes-Hut (Hilbert pre-order tree + skip-pointer traversal)
+from barnes_hut_hilbert_optimized import (
+    compute_hilbert_codes as ho_compute_codes,
+    sort_bodies_by_hilbert as ho_sort_bodies,
+    create_quadtree_hilbert as ho_create_quadtree,
+    get_accelerations_and_pe as ho_get_accel_and_pe,
+)
+
+# Match thesis figure typography (Computer Modern serif)
+plt.rcParams["mathtext.fontset"] = "cm"
+plt.rcParams["font.family"] = "serif"
+
+# Benchmark Parameters
+N_VALUES = [100, 250, 500, 1000, 2000, 3000, 5000, 7500, 10000, 25000, 50000, 100000]
+STEPS_PER_N = 5
+THETA = 0.5
+DT = 0.01
+G = 1.0
+SOFTENING = 0.1
+BLACK_HOLE_MASS = 5000.0
+
+
+def generate_initial_state(num_bodies, seed=42):
+    """Generates the central black hole and orbiting stars setup for a given N."""
+    np.random.seed(seed)
+    positions = np.zeros((num_bodies, 2), dtype=np.float64)
+    velocities = np.zeros((num_bodies, 2), dtype=np.float64)
+    masses = np.zeros(num_bodies, dtype=np.float64)
+
+    # 1. Central Black Hole
+    positions[0] = [50.0, 50.0]
+    velocities[0] = [0.0, 0.0]
+    masses[0] = BLACK_HOLE_MASS
+
+    # 2. Orbiting Stars
+    angles = np.random.uniform(0, 2 * np.pi, num_bodies - 1)
+    dists = np.random.uniform(10, 45, num_bodies - 1)
+
+    positions[1:, 0] = 50.0 + np.cos(angles) * dists
+    positions[1:, 1] = 50.0 + np.sin(angles) * dists
+    masses[1:] = np.random.uniform(0.1, 2.0, num_bodies - 1)
+
+    v_mag = np.sqrt(G * BLACK_HOLE_MASS / dists)
+    velocities[1:, 0] = -np.sin(angles) * v_mag
+    velocities[1:, 1] = np.cos(angles) * v_mag
+
+    # Zero net system momentum
+    total_p = np.sum(masses[1:, np.newaxis] * velocities[1:], axis=0)
+    velocities[0] = -total_p / BLACK_HOLE_MASS
+
+    return positions, velocities, masses
+
+
+def verify_physical_equivalence(num_bodies=500, theta=THETA):
+    """
+    Verifies that barnes_hut_morton_optimized and barnes_hut_hilbert_optimized
+    produce accelerations and potential energies identical to barnes_hut_2
+    (up to floating-point associativity ~1e-15).
+    """
+    pos, _, masses = generate_initial_state(num_bodies)
+    min_x, min_y = np.min(pos, axis=0)
+    max_x, max_y = np.max(pos, axis=0)
+    size = max(max_x - min_x, max_y - min_y) + 1.0
+
+    # Baseline (barnes_hut_2)
+    tree_bh2 = bh2_create_quadtree(pos, masses, min_x, min_y, size)
+    acc_bh2, pe_bh2 = bh2_get_accel_and_pe(tree_bh2, pos, masses, size, theta, G, SOFTENING)
+    acc_mag = np.linalg.norm(acc_bh2, axis=1)
+
+    # Morton-optimized (un-permuted back to original body order)
+    m_codes = mo_compute_codes(pos, min_x, min_y, size)
+    m_order = np.argsort(m_codes)
+    tree_mo = mo_create_quadtree(pos[m_order], masses[m_order], m_codes[m_order], size, theta)
+    acc_mo_s, pe_mo = mo_get_accel_and_pe(
+        tree_mo, pos[m_order], masses[m_order], size, theta, G, SOFTENING
+    )
+    acc_mo = np.empty_like(acc_mo_s)
+    acc_mo[m_order] = acc_mo_s
+
+    # Hilbert-optimized (un-permuted back to original body order)
+    h_codes = ho_compute_codes(pos, min_x, min_y, size)
+    h_order = np.argsort(h_codes)
+    tree_ho = ho_create_quadtree(pos[h_order], masses[h_order], h_codes[h_order], size, theta)
+    acc_ho_s, pe_ho = ho_get_accel_and_pe(
+        tree_ho, pos[h_order], masses[h_order], size, theta, G, SOFTENING
+    )
+    acc_ho = np.empty_like(acc_ho_s)
+    acc_ho[h_order] = acc_ho_s
+
+    max_rel_mo = np.max(np.linalg.norm(acc_mo - acc_bh2, axis=1) / acc_mag)
+    max_rel_ho = np.max(np.linalg.norm(acc_ho - acc_bh2, axis=1) / acc_mag)
+    max_rel_mh = np.max(np.linalg.norm(acc_ho - acc_mo, axis=1) / acc_mag)
+    pe_rel_mo = abs(pe_mo - pe_bh2) / abs(pe_bh2)
+    pe_rel_ho = abs(pe_ho - pe_bh2) / abs(pe_bh2)
+
+    print(f"Equivalence check (N = {num_bodies}, theta = {theta}):")
+    print(f"  Morton  vs BH2     -> max rel accel diff: {max_rel_mo:.3e} | rel PE diff: {pe_rel_mo:.3e}")
+    print(f"  Hilbert vs BH2     -> max rel accel diff: {max_rel_ho:.3e} | rel PE diff: {pe_rel_ho:.3e}")
+    print(f"  Hilbert vs Morton  -> max rel accel diff: {max_rel_mh:.3e}")
+
+
+def benchmark_bh2_original(num_bodies, steps):
+    """Baseline: barnes_hut_2.py (no space-filling curve sorting)."""
+    pos, vel, masses = generate_initial_state(num_bodies)
+
+    t_start = time.perf_counter()
+    for _ in range(steps):
+        min_x, min_y = np.min(pos, axis=0)
+        max_x, max_y = np.max(pos, axis=0)
+        size = max(max_x - min_x, max_y - min_y) + 1.0
+
+        tree = bh2_create_quadtree(pos, masses, min_x, min_y, size)
+        accel, _ = bh2_get_accel_and_pe(tree, pos, masses, size, THETA, G, SOFTENING)
+
+        vel += accel * DT
+        pos += vel * DT
+    t_elapsed = time.perf_counter() - t_start
+
+    return t_elapsed / steps
+
+
+def benchmark_morton_optimized(num_bodies, steps):
+    """Morton Z-order: barnes_hut_morton_optimized.py."""
+    pos, vel, masses = generate_initial_state(num_bodies)
+
+    t_start = time.perf_counter()
+    for _ in range(steps):
+        min_x, min_y = np.min(pos, axis=0)
+        max_x, max_y = np.max(pos, axis=0)
+        size = max(max_x - min_x, max_y - min_y) + 1.0
+
+        pos, vel, masses, codes = mo_sort_bodies(pos, vel, masses, min_x, min_y, size)
+        tree = mo_create_quadtree(pos, masses, codes, size, THETA)
+        accel, _ = mo_get_accel_and_pe(tree, pos, masses, size, THETA, G, SOFTENING)
+
+        vel += accel * DT
+        pos += vel * DT
+    t_elapsed = time.perf_counter() - t_start
+
+    return t_elapsed / steps
+
+
+def benchmark_hilbert_optimized(num_bodies, steps):
+    """Hilbert curve: barnes_hut_hilbert_optimized.py."""
+    pos, vel, masses = generate_initial_state(num_bodies)
+
+    t_start = time.perf_counter()
+    for _ in range(steps):
+        min_x, min_y = np.min(pos, axis=0)
+        max_x, max_y = np.max(pos, axis=0)
+        size = max(max_x - min_x, max_y - min_y) + 1.0
+
+        pos, vel, masses, codes = ho_sort_bodies(pos, vel, masses, min_x, min_y, size)
+        tree = ho_create_quadtree(pos, masses, codes, size, THETA)
+        accel, _ = ho_get_accel_and_pe(tree, pos, masses, size, THETA, G, SOFTENING)
+
+        vel += accel * DT
+        pos += vel * DT
+    t_elapsed = time.perf_counter() - t_start
+
+    return t_elapsed / steps
+
+
+if __name__ == "__main__":
+    # 1. Warm up all Numba JIT compilers so compilation time is excluded
+    print("Warming up Numba JIT functions across all 3 implementations...")
+    _ = benchmark_bh2_original(16, steps=1)
+    _ = benchmark_morton_optimized(16, steps=1)
+    _ = benchmark_hilbert_optimized(16, steps=1)
+
+    # 2. Verify all three implementations compute the same physics
+    verify_physical_equivalence(num_bodies=500, theta=THETA)
+
+    bh2_times = []
+    mo_times = []
+    ho_times = []
+
+    print(f"\nRunning benchmark ({STEPS_PER_N} steps per N, theta={THETA}):")
+    header = (
+        f"{'N':>7} | {'BH2 Orig (ms)':>13} | {'Morton Opt (ms)':>15} | "
+        f"{'Hilbert Opt (ms)':>16} | {'Morton / BH2':>12} | "
+        f"{'Hilbert / BH2':>13} | {'Hilbert / Morton':>16}"
+    )
+    print(header)
+    print("-" * len(header))
+
+    for n in N_VALUES:
+        t_bh2 = benchmark_bh2_original(n, STEPS_PER_N) * 1e3
+        t_mo = benchmark_morton_optimized(n, STEPS_PER_N) * 1e3
+        t_ho = benchmark_hilbert_optimized(n, STEPS_PER_N) * 1e3
+
+        bh2_times.append(t_bh2)
+        mo_times.append(t_mo)
+        ho_times.append(t_ho)
+
+        speedup_mo = t_bh2 / t_mo
+        speedup_ho = t_bh2 / t_ho
+        ratio_hm = t_ho / t_mo
+
+        print(
+            f"{n:7d} | {t_bh2:13.3f} | {t_mo:15.3f} | "
+            f"{t_ho:16.3f} | {speedup_mo:11.2f}x | "
+            f"{speedup_ho:12.2f}x | {ratio_hm:15.3f}x"
+        )
+
+    N_arr = np.array(N_VALUES, dtype=np.float64)
+    bh2_arr = np.array(bh2_times)
+    mo_arr = np.array(mo_times)
+    ho_arr = np.array(ho_times)
+
+    # =========================================================================
+    # FIGURE 1: Execution Time Scaling (Linear and Log-Log)
+    # =========================================================================
+    fig1, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 5.0))
+
+    # Left Subplot: Linear Scale
+    ax1.plot(N_arr, bh2_arr, "o-", color="crimson", label=rf"Original Barnes-Hut ($\theta={THETA}$)")
+    ax1.plot(N_arr, mo_arr, "s-", color="C0", label=r"Morton Z-Order Pre-Order + Skip")
+    ax1.plot(N_arr, ho_arr, "^-", color="seagreen", label=r"Hilbert Curve Pre-Order + Skip")
+    ax1.set_xlabel(r"Number of bodies $N$", fontsize=12)
+    ax1.set_ylabel(r"Average time per step (ms)", fontsize=12)
+    ax1.set_title(r"Execution Time per Timestep (Linear Scale)", fontsize=13)
+    ax1.grid(True, linestyle="--", alpha=0.5)
+    ax1.legend(fontsize=10)
+
+    # Right Subplot: Log-Log Scale with Asymptotic Reference Slope
+    ax2.loglog(N_arr, bh2_arr, "o-", color="crimson", label=r"Original Barnes-Hut")
+    ax2.loglog(N_arr, mo_arr, "s-", color="C0", label=r"Morton Z-Order Pre-Order + Skip")
+    ax2.loglog(N_arr, ho_arr, "^-", color="seagreen", label=r"Hilbert Curve Pre-Order + Skip")
+
+    ref_nlogn = bh2_arr[-1] * (N_arr * np.log2(N_arr)) / (N_arr[-1] * np.log2(N_arr[-1]))
+    ax2.loglog(N_arr, ref_nlogn, "--", color="black", alpha=0.5, label=r"$\propto N \log N$ reference")
+
+    ax2.set_xlabel(r"Number of bodies $N$", fontsize=12)
+    ax2.set_ylabel(r"Average time per step (ms)", fontsize=12)
+    ax2.set_title(r"Asymptotic Scaling (Log-Log Scale)", fontsize=13)
+    ax2.grid(True, which="both", linestyle="--", alpha=0.5)
+    ax2.legend(fontsize=10)
+
+    plt.tight_layout()
+    fig1.savefig("morton_hilbert_scaling.pdf", bbox_inches="tight")
+
+    # =========================================================================
+    # FIGURE 2: Speedup over Original BH2 & Direct Morton vs. Hilbert Ratio
+    # =========================================================================
+    fig2, (ax3, ax4) = plt.subplots(1, 2, figsize=(12.5, 4.8))
+
+    # Left Subplot: Speedup relative to barnes_hut_2
+    ax3.semilogx(N_arr, bh2_arr / mo_arr, "s-", color="C0", label=r"Morton Optimized vs. Original BH2")
+    ax3.semilogx(N_arr, bh2_arr / ho_arr, "^-", color="seagreen", label=r"Hilbert Optimized vs. Original BH2")
+    ax3.axhline(1.0, color="crimson", linestyle="--", alpha=0.6, label=r"Original BH2 baseline ($1.0\times$)")
+    ax3.set_xlabel(r"Number of bodies $N$", fontsize=12)
+    ax3.set_ylabel(r"Speedup ($T_{\mathrm{BH2}} / T_{\mathrm{SFC}}$)", fontsize=12)
+    ax3.set_title(rf"Speedup Over Original Barnes-Hut ($\theta={THETA}$)", fontsize=13)
+    ax3.grid(True, which="both", linestyle="--", alpha=0.5)
+    ax3.legend(fontsize=10)
+
+    # Right Subplot: Direct Speedup of Hilbert relative to Morton (T_Morton / T_Hilbert)
+    rel_speedup = mo_arr / ho_arr
+    ax4.semilogx(N_arr, rel_speedup, "D-", color="purple", label=r"$T_{\mathrm{Morton}} / T_{\mathrm{Hilbert}}$")
+    ax4.axhline(1.0, color="black", linestyle="--", alpha=0.6, label=r"Parity ($1.0\times$)")
+    ax4.set_xlabel(r"Number of bodies $N$", fontsize=12)
+    ax4.set_ylabel(r"Relative Speedup ($T_{\mathrm{Morton}} / T_{\mathrm{Hilbert}}$)", fontsize=12)
+    ax4.set_title(r"Direct Comparison: Hilbert vs. Morton ($>1$: Hilbert faster)", fontsize=13)
+    ax4.grid(True, which="both", linestyle="--", alpha=0.5)
+    ax4.legend(fontsize=10)
+
+    plt.tight_layout()
+    fig2.savefig("morton_hilbert_speedup.pdf", bbox_inches="tight")
+
+    plt.show()
+
+============================================================
 # FILE: Figure scripts/Barnes Hut tree visual.py
 ============================================================
 
@@ -1741,6 +2049,216 @@ print("Saved: barnes_hut_subdivision.pdf, barnes_hut_tree.pdf, "
       "barnes_hut_subdivision_morton.pdf, barnes_hut_tree_morton.pdf, "
       "barnes_hut_subdivision_hilbert.pdf, barnes_hut_tree_hilbert.pdf, "
       "and barnes_hut_subdivision_100.pdf")
+
+============================================================
+# FILE: Figure scripts/barnes_hut_opening_angle.py
+============================================================
+
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+
+plt.rcParams['mathtext.fontset'] = 'cm'
+plt.rcParams['font.family'] = 'serif'
+
+
+class Particle:
+    def __init__(self, x, y, mass, pid=None):
+        self.x = x
+        self.y = y
+        self.mass = mass
+        self.pid = pid
+
+
+class QuadNode:
+    def __init__(self, x_min, y_min, size, depth=0):
+        self.x_min = x_min
+        self.y_min = y_min
+        self.size = size
+        self.depth = depth
+        self.particles = []
+        self.children = []
+        self.total_mass = 0.0
+        self.com_x = 0.0
+        self.com_y = 0.0
+
+    def insert(self, p):
+        if not (self.x_min <= p.x < self.x_min + self.size and
+                self.y_min <= p.y < self.y_min + self.size):
+            return False
+        self.particles.append(p)
+        return True
+
+    def subdivide_and_compute(self):
+        n_particles = len(self.particles)
+        if n_particles == 0:
+            self.total_mass = 0.0
+            return
+        self.total_mass = sum(p.mass for p in self.particles)
+        self.com_x = sum(p.x * p.mass for p in self.particles) / self.total_mass
+        self.com_y = sum(p.y * p.mass for p in self.particles) / self.total_mass
+        if n_particles == 1:
+            return
+        h = self.size / 2.0
+        nw = QuadNode(self.x_min,     self.y_min + h, h, self.depth + 1)
+        ne = QuadNode(self.x_min + h, self.y_min + h, h, self.depth + 1)
+        sw = QuadNode(self.x_min,     self.y_min,     h, self.depth + 1)
+        se = QuadNode(self.x_min + h, self.y_min,     h, self.depth + 1)
+        for p in self.particles:
+            if nw.insert(p): continue
+            if ne.insert(p): continue
+            if sw.insert(p): continue
+            if se.insert(p): continue
+        self.children = [nw, ne, sw, se]
+        for child in self.children:
+            child.subdivide_and_compute()
+
+
+def plot_boundary(node, ax, lw=1.1, show_com=True, com_size=7, com_lw=1.2):
+    rect = patches.Rectangle(
+        (node.x_min, node.y_min), node.size, node.size,
+        linewidth=lw, edgecolor='purple', facecolor='none', alpha=0.85, zorder=2
+    )
+    ax.add_patch(rect)
+    if show_com and len(node.particles) > 1:
+        ax.plot(node.com_x, node.com_y, '+', color='crimson',
+                markersize=com_size, markeredgewidth=com_lw, zorder=4)
+    for child in node.children:
+        plot_boundary(child, ax, lw=lw, show_com=show_com, com_size=com_size, com_lw=com_lw)
+
+
+def compute_visible_angle(px, py, node):
+    corners = [
+        (node.x_min, node.y_min),
+        (node.x_min + node.size, node.y_min),
+        (node.x_min + node.size, node.y_min + node.size),
+        (node.x_min, node.y_min + node.size),
+    ]
+    ref_rad = np.arctan2(node.com_y - py, node.com_x - px)
+    rel_angles = []
+    for cx, cy in corners:
+        ang = np.arctan2(cy - py, cx - px)
+        diff = np.arctan2(np.sin(ang - ref_rad), np.cos(ang - ref_rad))
+        rel_angles.append((diff, cx, cy))
+    min_entry = min(rel_angles, key=lambda item: item[0])
+    max_entry = max(rel_angles, key=lambda item: item[0])
+    t1_deg = np.degrees(ref_rad + min_entry[0])
+    t2_deg = np.degrees(ref_rad + max_entry[0])
+    return t1_deg, t2_deg, (min_entry[1], min_entry[2]), (max_entry[1], max_entry[2])
+
+
+coords_and_masses_random = [
+    (0.72, 0.25, 1.3),  # Body 1 (SE)
+    (0.35, 0.82, 0.8),  # Body 2 (NW)
+    (0.19, 0.21, 0.6),  # Body 3 (SW)
+    (0.75, 0.78, 1.4),  # Body 4 (NE)
+    (0.14, 0.38, 0.7),  # Body 5 (SW)
+    (0.15, 0.85, 1.2),  # Body 6 (NW)
+    (0.36, 0.15, 1.0),  # Body 7 (SW)
+    (0.38, 0.62, 1.1),  # Body 8 (NW)
+    (0.12, 0.14, 0.9),  # Body 9 (SW)
+]
+
+particles = [Particle(x, y, m, i + 1) for i, (x, y, m) in enumerate(coords_and_masses_random)]
+root = QuadNode(0.0, 0.0, 1.0)
+for p in particles:
+    root.insert(p)
+root.subdivide_and_compute()
+
+target_body = particles[3]      # Body 4 at (0.75, 0.78)
+target_cell = root.children[2]  # SW quadrant [0, 0.5] x [0, 0.5]
+t1_deg, t2_deg, c_min, c_max = compute_visible_angle(target_body.x, target_body.y, target_cell)
+
+fig, ax = plt.subplots(figsize=(5.5, 5.5))
+ax.set_xlim(0, 1)
+ax.set_ylim(0, 1)
+ax.set_aspect('equal')
+ax.set_xlabel('$x$', fontsize=14)
+ax.set_ylabel('$y$', fontsize=14)
+
+plot_boundary(root, ax, lw=1.1, show_com=True, com_size=7, com_lw=1.2)
+
+cell_highlight = patches.Rectangle(
+    (target_cell.x_min, target_cell.y_min), target_cell.size, target_cell.size,
+    linewidth=1.8, edgecolor='#d97706', facecolor='#fef3c7', alpha=0.55, zorder=1
+)
+ax.add_patch(cell_highlight)
+
+ax.scatter([target_body.x], [target_body.y], s=260, facecolors='none',
+           edgecolors='#d97706', linewidths=1.8, zorder=6)
+
+ax.scatter([p.x for p in particles], [p.y for p in particles],
+           s=[p.mass * 85 for p in particles], c='C0',
+           edgecolors='black', linewidths=1.0, zorder=5)
+
+for p in particles:
+    ax.annotate(
+        f"${p.pid}$",
+        (p.x, p.y),
+        xytext=(5, 5),
+        textcoords='offset points',
+        fontsize=10,
+        fontweight='bold',
+        color='black',
+        bbox=dict(boxstyle='round,pad=0.1', facecolor='white', edgecolor='none', alpha=0.75),
+        zorder=7
+    )
+
+cone_wedge = patches.Wedge(
+    (target_body.x, target_body.y), r=1.15, theta1=t1_deg, theta2=t2_deg,
+    facecolor='#f59e0b', edgecolor='none', alpha=0.14, zorder=1
+)
+cone_wedge.set_clip_path(ax.patch)
+ax.add_patch(cone_wedge)
+
+for cx, cy in (c_min, c_max):
+    ax.plot([target_body.x, cx], [target_body.y, cy],
+            linestyle=':', linewidth=1.3, color='#b45309', zorder=3)
+
+arc_radius = 0.19
+angle_arc = patches.Arc(
+    (target_body.x, target_body.y), width=2 * arc_radius, height=2 * arc_radius,
+    angle=0.0, theta1=t1_deg, theta2=t2_deg,
+    linewidth=1.5, color='#b45309', zorder=6
+)
+ax.add_patch(angle_arc)
+
+mid_angle_rad = np.radians(0.5 * (t1_deg + t2_deg))
+ax.text(
+    target_body.x + (arc_radius + 0.055) * np.cos(mid_angle_rad),
+    target_body.y + (arc_radius + 0.055) * np.sin(mid_angle_rad),
+    r'$\alpha$', fontsize=13, color='#92400e', ha='center', va='center', zorder=7
+)
+
+ax.plot([target_body.x, target_cell.com_x], [target_body.y, target_cell.com_y],
+        linestyle='--', linewidth=1.4, color='crimson', zorder=4)
+ax.plot([target_cell.com_x], [target_cell.com_y], '+', color='crimson',
+        markersize=9, markeredgewidth=1.8, zorder=6)
+
+mid_dx = 0.52 * target_body.x + 0.48 * target_cell.com_x
+mid_dy = 0.52 * target_body.y + 0.48 * target_cell.com_y
+ax.text(
+    mid_dx - 0.045, mid_dy + 0.045,
+    r'$d$', fontsize=12, color='crimson',
+    ha='center', va='center',
+    bbox=dict(boxstyle='round,pad=0.1', facecolor='white', edgecolor='none', alpha=0.8),
+    zorder=7
+)
+
+ax.annotate(
+    '', xy=(0.0, 0.518), xytext=(0.5, 0.518),
+    arrowprops=dict(arrowstyle='<->', color='#92400e', lw=1.2, shrinkA=0, shrinkB=0),
+    zorder=6
+)
+ax.text(
+    0.25, 0.533, r'$s$', fontsize=12, color='#92400e',
+    ha='center', va='bottom',
+    bbox=dict(boxstyle='round,pad=0.08', facecolor='white', edgecolor='none', alpha=0.8),
+    zorder=7
+)
+
+plt.savefig('barnes_hut_visible_angle.pdf', bbox_inches='tight')
+plt.show()
 
 ============================================================
 # FILE: Figure scripts/morton_curve_visual.py
@@ -2518,6 +3036,411 @@ if __name__ == "__main__":
         # 5. Update visuals
         ax.set_title(f"Barnes-Hut Flat-Tree N-Body (Step {frame})", color="white")
         scatter.set_offsets(positions)
+
+        info_text.set_text(
+            f"Step      : {frame}\n"
+            f"Momentum  : {p_mag:.4e}\n"
+            f"Kinetic E : {ke:.4e}\n"
+            f"Potential : {pe:.4e}\n"
+            f"Total E   : {total_energy:.4e}"
+        )
+        return scatter, info_text
+
+    ani = animation.FuncAnimation(fig, animate, frames=STEPS, interval=20, repeat=False)
+    plt.show()
+
+============================================================
+# FILE: Simulation scripts/barnes_hut_hilbert_optimized.py
+============================================================
+
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+from numba import njit
+
+# Simulation Parameters
+NUM_BODIES = 1000
+THETA = 0.5
+DT = 0.01
+STEPS = 1000
+G = 1.0
+SOFTENING = 0.1
+BLACK_HOLE_MASS = 5000.0
+
+# Compact Pre-Order Tree column indices (5 columns instead of 7)
+MASS_IDX = 0
+COM_X_IDX = 1
+COM_Y_IDX = 2
+CRIT_R2_IDX = 3  # Precomputed (node_width / theta)^2
+SKIP_IDX = 4     # Index of the next node in pre-order if this subtree is skipped
+
+
+@njit
+def _xy_to_hilbert_31(ix, iy):
+    """
+    Maps 31-bit integer grid coordinates (ix, iy) in [0, 2^31 - 1]^2
+    to a 62-bit Hilbert curve index in [0, 2^62 - 1] stored in int64.
+    """
+    x = np.int64(ix)
+    y = np.int64(iy)
+    h = np.int64(0)
+    max_int = (np.int64(1) << np.int64(31)) - np.int64(1)
+
+    for k in range(30, -1, -1):
+        rx = (x >> k) & np.int64(1)
+        ry = (y >> k) & np.int64(1)
+
+        # Base-4 Hilbert digit: (0,0)->0, (0,1)->1, (1,1)->2, (1,0)->3
+        quad = (np.int64(3) * rx) ^ ry
+        h = (h << np.int64(2)) | quad
+
+        # Transform remaining lower bits into the child quadrant's local frame
+        if ry == 0:
+            if rx == 1:
+                x ^= max_int
+                y ^= max_int
+            tmp = x
+            x = y
+            y = tmp
+
+    return h
+
+
+@njit
+def compute_hilbert_codes(positions, min_x, min_y, size):
+    """Computes a 62-bit Hilbert curve index stored in int64 for each body."""
+    num_bodies = len(positions)
+    codes = np.empty(num_bodies, dtype=np.int64)
+    scale = float(1 << 31) / size
+    max_int = (1 << 31) - 1
+
+    for i in range(num_bodies):
+        ix = int((positions[i, 0] - min_x) * scale)
+        iy = int((positions[i, 1] - min_y) * scale)
+
+        if ix < 0:
+            ix = 0
+        elif ix > max_int:
+            ix = max_int
+
+        if iy < 0:
+            iy = 0
+        elif iy > max_int:
+            iy = max_int
+
+        codes[i] = _xy_to_hilbert_31(ix, iy)
+
+    return codes
+
+
+@njit
+def sort_bodies_by_hilbert(positions, velocities, masses, min_x, min_y, size):
+    """Sorts positions, velocities, and masses along the Hilbert curve."""
+    codes = compute_hilbert_codes(positions, min_x, min_y, size)
+    order = np.argsort(codes)
+    return positions[order], velocities[order], masses[order], codes[order]
+
+
+@njit
+def _split_by_quadrant(codes, start, end, shift, q_threshold):
+    """
+    Binary search in [start, end) for the first index k where
+    ((codes[k] >> shift) & 3) >= q_threshold.
+    """
+    lo = start
+    hi = end
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        q = (codes[mid] >> shift) & 3
+        if q < q_threshold:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@njit
+def create_quadtree_hilbert(positions, masses, codes, size, theta=0.5):
+    """
+    Constructs a linearized Depth-First Pre-Order quadtree directly from
+    Hilbert-sorted bodies using O(1) prefix sums for CoM and O(log N) binary
+    search for quadrant splitting.
+    Every row is: [mass, com_x, com_y, crit_r2, skip_idx]
+    """
+    num_bodies = len(positions)
+    max_nodes = num_bodies * 8
+    tree = np.empty((max_nodes, 5), dtype=np.float64)
+
+    # 1. Precompute 1D Prefix Sums in O(N) so any node's Mass & CoM is O(1)
+    pref_m = np.empty(num_bodies + 1, dtype=np.float64)
+    pref_mx = np.empty(num_bodies + 1, dtype=np.float64)
+    pref_my = np.empty(num_bodies + 1, dtype=np.float64)
+    pref_m[0] = 0.0
+    pref_mx[0] = 0.0
+    pref_my[0] = 0.0
+
+    for i in range(num_bodies):
+        m = masses[i]
+        pref_m[i + 1] = pref_m[i] + m
+        pref_mx[i + 1] = pref_mx[i] + m * positions[i, 0]
+        pref_my[i + 1] = pref_my[i] + m * positions[i, 1]
+
+    # 2. Pre-allocated stack for top-down Pre-Order construction
+    # When stack_depth[sp] == -1, stack_start[sp] holds the parent node_idx
+    # whose subtree just finished, so we can set its skip_idx = node_counter.
+    max_stack = 512
+    stack_start = np.empty(max_stack, dtype=np.int64)
+    stack_end = np.empty(max_stack, dtype=np.int64)
+    stack_depth = np.empty(max_stack, dtype=np.int64)
+
+    sp = 0
+    stack_start[sp] = 0
+    stack_end[sp] = num_bodies
+    stack_depth[sp] = 0
+    sp += 1
+
+    node_counter = 0
+    inv_theta_sq = 1.0 / (theta * theta)
+
+    while sp > 0:
+        sp -= 1
+        depth = stack_depth[sp]
+
+        # Subtree completion marker: record the skip pointer for the finished internal node
+        if depth == -1:
+            finished_node_idx = stack_start[sp]
+            tree[finished_node_idx, SKIP_IDX] = float(node_counter)
+            continue
+
+        start = stack_start[sp]
+        end = stack_end[sp]
+        count = end - start
+
+        node_idx = node_counter
+        node_counter += 1
+
+        # O(1) Mass and Center of Mass via prefix sums
+        total_mass = pref_m[end] - pref_m[start]
+        com_x = (pref_mx[end] - pref_mx[start]) / total_mass
+        com_y = (pref_my[end] - pref_my[start]) / total_mass
+
+        tree[node_idx, MASS_IDX] = total_mass
+        tree[node_idx, COM_X_IDX] = com_x
+        tree[node_idx, COM_Y_IDX] = com_y
+
+        # Stop condition: single body, identical Hilbert codes, or max bit depth (30) reached
+        if count <= 1 or depth > 30 or codes[start] == codes[end - 1]:
+            tree[node_idx, CRIT_R2_IDX] = 0.0
+            tree[node_idx, SKIP_IDX] = float(node_counter)  # node_idx + 1
+            continue
+
+        node_width = size / (2.0 ** depth)
+        tree[node_idx, CRIT_R2_IDX] = (node_width * node_width) * inv_theta_sq
+
+        # Push completion marker so skip_idx is patched once all children finish
+        stack_start[sp] = node_idx
+        stack_depth[sp] = -1
+        sp += 1
+
+        shift = 2 * (30 - depth)
+        q_first = (codes[start] >> shift) & 3
+        q_last = (codes[end - 1] >> shift) & 3
+
+        # Fast path: if all bodies in [start, end) fall into the same quadrant, skip binary search
+        if q_first == q_last:
+            stack_start[sp] = start
+            stack_end[sp] = end
+            stack_depth[sp] = depth + 1
+            sp += 1
+        else:
+            # O(log count) binary searches to find quadrant boundaries
+            s2 = _split_by_quadrant(codes, start, end, shift, 2)
+            s1 = _split_by_quadrant(codes, start, s2, shift, 1)
+            s3 = _split_by_quadrant(codes, s2, end, shift, 3)
+
+            # Push non-empty quadrants in reverse order (3 -> 2 -> 1 -> 0)
+            # so they are popped in strict Hilbert order (0 -> 1 -> 2 -> 3)
+            if end > s3:
+                stack_start[sp] = s3
+                stack_end[sp] = end
+                stack_depth[sp] = depth + 1
+                sp += 1
+            if s3 > s2:
+                stack_start[sp] = s2
+                stack_end[sp] = s3
+                stack_depth[sp] = depth + 1
+                sp += 1
+            if s2 > s1:
+                stack_start[sp] = s1
+                stack_end[sp] = s2
+                stack_depth[sp] = depth + 1
+                sp += 1
+            if s1 > start:
+                stack_start[sp] = start
+                stack_end[sp] = s1
+                stack_depth[sp] = depth + 1
+                sp += 1
+
+    return tree[:node_counter]
+
+
+@njit
+def create_quadtree(positions, masses, min_x, min_y, size):
+    """
+    Wrapper matching the signature of barnes_hut_2.create_quadtree for benchmarks.
+    Assumes positions and masses have been sorted by sort_bodies_by_hilbert.
+    """
+    codes = compute_hilbert_codes(positions, min_x, min_y, size)
+    return create_quadtree_hilbert(positions, masses, codes, size, THETA)
+
+
+@njit
+def get_accelerations_and_pe(tree, positions, masses, size, theta, G=1.0, softening=0.1):
+    """
+    Stackless Pre-Order traversal of the linearized quadtree using skip pointers.
+    """
+    num_bodies = len(positions)
+    num_nodes = len(tree)
+    accel = np.zeros((num_bodies, 2), dtype=np.float64)
+    pe_per_body = np.zeros(num_bodies, dtype=np.float64)
+    soft_sq = softening * softening
+
+    for body in range(num_bodies):
+        bx = positions[body, 0]
+        by = positions[body, 1]
+        body_mass = masses[body]
+
+        ax_b = 0.0
+        ay_b = 0.0
+        pe_b = 0.0
+
+        node_idx = 0
+        while node_idx < num_nodes:
+            node_mass = tree[node_idx, MASS_IDX]
+            dx = tree[node_idx, COM_X_IDX] - bx
+            dy = tree[node_idx, COM_Y_IDX] - by
+            r2_unsoft = dx * dx + dy * dy
+            crit_r2 = tree[node_idx, CRIT_R2_IDX]
+            next_if_skip = int(tree[node_idx, SKIP_IDX])
+
+            dist_sq = r2_unsoft + soft_sq
+
+            if next_if_skip == node_idx + 1:
+                # Leaf node: evaluate interaction unless self-interacting
+                if r2_unsoft > 1e-16:
+                    dist = np.sqrt(dist_sq)
+                    inv_dist3 = 1.0 / (dist_sq * dist)
+                    f_acc = G * node_mass * inv_dist3
+                    ax_b += f_acc * dx
+                    ay_b += f_acc * dy
+                    pe_b += -G * body_mass * node_mass / dist
+                node_idx = next_if_skip
+            elif dist_sq > crit_r2:
+                # Internal node passes MAC: accept monopole and skip entire subtree
+                dist = np.sqrt(dist_sq)
+                inv_dist3 = 1.0 / (dist_sq * dist)
+                f_acc = G * node_mass * inv_dist3
+                ax_b += f_acc * dx
+                ay_b += f_acc * dy
+                pe_b += -G * body_mass * node_mass / dist
+                node_idx = next_if_skip
+            else:
+                # Internal node fails MAC: open by stepping sequentially to first child
+                node_idx += 1
+
+        accel[body, 0] = ax_b
+        accel[body, 1] = ay_b
+        pe_per_body[body] = pe_b
+
+    total_pe = 0.5 * np.sum(pe_per_body)
+    return accel, total_pe
+
+
+def calculate_physics(velocities, masses, pe):
+    """Calculates total momentum magnitude, kinetic energy, and potential energy."""
+    momentum = np.sum(masses[:, np.newaxis] * velocities, axis=0)
+    p_mag = np.linalg.norm(momentum)
+    ke = 0.5 * np.sum(masses * np.sum(velocities**2, axis=1))
+    return p_mag, ke, pe
+
+
+if __name__ == "__main__":
+    np.random.seed(42)
+    positions = np.zeros((NUM_BODIES, 2), dtype=np.float64)
+    velocities = np.zeros((NUM_BODIES, 2), dtype=np.float64)
+    masses = np.zeros(NUM_BODIES, dtype=np.float64)
+
+    # 1. Central Black Hole
+    positions[0] = [50.0, 50.0]
+    velocities[0] = [0.0, 0.0]
+    masses[0] = BLACK_HOLE_MASS
+
+    # 2. Orbiting Stars
+    angles = np.random.uniform(0, 2 * np.pi, NUM_BODIES - 1)
+    dists = np.random.uniform(10, 45, NUM_BODIES - 1)
+
+    positions[1:, 0] = 50.0 + np.cos(angles) * dists
+    positions[1:, 1] = 50.0 + np.sin(angles) * dists
+    masses[1:] = np.random.uniform(0.1, 2.0, NUM_BODIES - 1)
+
+    v_mag = np.sqrt(G * BLACK_HOLE_MASS / dists)
+    velocities[1:, 0] = -np.sin(angles) * v_mag
+    velocities[1:, 1] = np.cos(angles) * v_mag
+
+    total_p = np.sum(masses[1:, np.newaxis] * velocities[1:], axis=0)
+    velocities[0] = -total_p / BLACK_HOLE_MASS
+
+    # Warm-up JIT compilation
+    min_x, min_y = np.min(positions, axis=0)
+    max_x, max_y = np.max(positions, axis=0)
+    init_size = max(max_x - min_x, max_y - min_y) + 1.0
+    positions, velocities, masses, codes = sort_bodies_by_hilbert(
+        positions, velocities, masses, min_x, min_y, init_size
+    )
+    _tree = create_quadtree_hilbert(positions, masses, codes, init_size, THETA)
+    _ = get_accelerations_and_pe(_tree, positions, masses, init_size, THETA, G, SOFTENING)
+
+    # Setup plot
+    fig, ax = plt.subplots(figsize=(8, 8))
+    fig.patch.set_facecolor('black')
+    ax.set_facecolor('black')
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 100)
+
+    sizes = np.where(masses < 1000, 3, 150)
+    colors = np.where(masses < 1000, 'white', 'orange')
+    scatter = ax.scatter(positions[:, 0], positions[:, 1], s=sizes, c=colors, alpha=0.8)
+
+    info_text = ax.text(
+        0.02, 0.98, '', transform=ax.transAxes, color='cyan',
+        fontsize=10, verticalalignment='top', fontfamily='monospace'
+    )
+
+    def animate(frame):
+        global positions, velocities, masses
+
+        min_x, min_y = np.min(positions, axis=0)
+        max_x, max_y = np.max(positions, axis=0)
+        size = max(max_x - min_x, max_y - min_y) + 1.0
+
+        positions, velocities, masses, codes = sort_bodies_by_hilbert(
+            positions, velocities, masses, min_x, min_y, size
+        )
+        tree = create_quadtree_hilbert(positions, masses, codes, size, THETA)
+        accelerations, pe = get_accelerations_and_pe(
+            tree, positions, masses, size, THETA, G, SOFTENING
+        )
+
+        velocities += accelerations * DT
+        positions += velocities * DT
+
+        p_mag, ke, pe = calculate_physics(velocities, masses, pe)
+        total_energy = ke + pe
+
+        ax.set_title(f"Barnes-Hut Hilbert Pre-Order N-Body (Step {frame})", color="white")
+        scatter.set_offsets(positions)
+        scatter.set_sizes(np.where(masses < 1000, 3, 150))
+        scatter.set_color(np.where(masses < 1000, 'white', 'orange'))
 
         info_text.set_text(
             f"Step      : {frame}\n"
