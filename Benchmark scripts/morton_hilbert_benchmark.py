@@ -44,12 +44,26 @@ plt.rcParams["font.family"] = "serif"
 
 # Benchmark Parameters
 N_VALUES = [100, 250, 500, 1000, 2000, 3000, 5000, 7500, 10000, 25000, 50000, 100000]
-STEPS_PER_N = 5
+NUM_TRIALS = 60              # Multiple of 6 visits every execution-order permutation equally
+TARGET_TRIAL_TIME_S = 0.2  # Target duration per trial per solver (controls dynamic steps)
+MIN_STEPS = 5
+MAX_STEPS = 200
+
 THETA = 0.5
 DT = 0.01
 G = 1.0
 SOFTENING = 0.1
 BLACK_HOLE_MASS = 5000.0
+
+# All 6 execution orders so thermal / Turbo-Boost drift is balanced across solvers
+TRIAL_ORDERS = [
+    ("bh2", "morton", "hilbert"),
+    ("morton", "hilbert", "bh2"),
+    ("hilbert", "bh2", "morton"),
+    ("bh2", "hilbert", "morton"),
+    ("hilbert", "morton", "bh2"),
+    ("morton", "bh2", "hilbert"),
+]
 
 
 def generate_initial_state(num_bodies, seed=42):
@@ -131,10 +145,13 @@ def verify_physical_equivalence(num_bodies=500, theta=THETA):
     print(f"  Hilbert vs Morton  -> max rel accel diff: {max_rel_mh:.3e}")
 
 
-def benchmark_bh2_original(num_bodies, steps):
-    """Baseline: barnes_hut_2.py (no space-filling curve sorting)."""
-    pos, vel, masses = generate_initial_state(num_bodies)
+def benchmark_bh2_original(base_pos, base_vel, base_masses, steps):
+    """Baseline: barnes_hut_2.py. Returns (total_s_per_step, traversal_s_per_step)."""
+    pos = base_pos.copy()
+    vel = base_vel.copy()
+    masses = base_masses.copy()
 
+    t_trav = 0.0
     t_start = time.perf_counter()
     for _ in range(steps):
         min_x, min_y = np.min(pos, axis=0)
@@ -142,19 +159,25 @@ def benchmark_bh2_original(num_bodies, steps):
         size = max(max_x - min_x, max_y - min_y) + 1.0
 
         tree = bh2_create_quadtree(pos, masses, min_x, min_y, size)
+
+        t_tr0 = time.perf_counter()
         accel, _ = bh2_get_accel_and_pe(tree, pos, masses, size, THETA, G, SOFTENING)
+        t_trav += time.perf_counter() - t_tr0
 
         vel += accel * DT
         pos += vel * DT
-    t_elapsed = time.perf_counter() - t_start
+    t_total = time.perf_counter() - t_start
 
-    return t_elapsed / steps
+    return t_total / steps, t_trav / steps
 
 
-def benchmark_morton_optimized(num_bodies, steps):
-    """Morton Z-order: barnes_hut_morton_optimized.py."""
-    pos, vel, masses = generate_initial_state(num_bodies)
+def benchmark_morton_optimized(base_pos, base_vel, base_masses, steps):
+    """Morton Z-order: barnes_hut_morton_optimized.py. Returns (total_s, trav_s) per step."""
+    pos = base_pos.copy()
+    vel = base_vel.copy()
+    masses = base_masses.copy()
 
+    t_trav = 0.0
     t_start = time.perf_counter()
     for _ in range(steps):
         min_x, min_y = np.min(pos, axis=0)
@@ -163,19 +186,25 @@ def benchmark_morton_optimized(num_bodies, steps):
 
         pos, vel, masses, codes = mo_sort_bodies(pos, vel, masses, min_x, min_y, size)
         tree = mo_create_quadtree(pos, masses, codes, size, THETA)
+
+        t_tr0 = time.perf_counter()
         accel, _ = mo_get_accel_and_pe(tree, pos, masses, size, THETA, G, SOFTENING)
+        t_trav += time.perf_counter() - t_tr0
 
         vel += accel * DT
         pos += vel * DT
-    t_elapsed = time.perf_counter() - t_start
+    t_total = time.perf_counter() - t_start
 
-    return t_elapsed / steps
+    return t_total / steps, t_trav / steps
 
 
-def benchmark_hilbert_optimized(num_bodies, steps):
-    """Hilbert curve: barnes_hut_hilbert_optimized.py."""
-    pos, vel, masses = generate_initial_state(num_bodies)
+def benchmark_hilbert_optimized(base_pos, base_vel, base_masses, steps):
+    """Hilbert curve: barnes_hut_hilbert_optimized.py. Returns (total_s, trav_s) per step."""
+    pos = base_pos.copy()
+    vel = base_vel.copy()
+    masses = base_masses.copy()
 
+    t_trav = 0.0
     t_start = time.perf_counter()
     for _ in range(steps):
         min_x, min_y = np.min(pos, axis=0)
@@ -184,88 +213,140 @@ def benchmark_hilbert_optimized(num_bodies, steps):
 
         pos, vel, masses, codes = ho_sort_bodies(pos, vel, masses, min_x, min_y, size)
         tree = ho_create_quadtree(pos, masses, codes, size, THETA)
+
+        t_tr0 = time.perf_counter()
         accel, _ = ho_get_accel_and_pe(tree, pos, masses, size, THETA, G, SOFTENING)
+        t_trav += time.perf_counter() - t_tr0
 
         vel += accel * DT
         pos += vel * DT
-    t_elapsed = time.perf_counter() - t_start
+    t_total = time.perf_counter() - t_start
 
-    return t_elapsed / steps
+    return t_total / steps, t_trav / steps
+
+
+def choose_dynamic_steps(base_pos, base_vel, base_masses):
+    """
+    Estimates per-step runtime using a single pilot step of Morton-optimized BH
+    and scales the step count so each trial lasts ~TARGET_TRIAL_TIME_S.
+    """
+    t_pilot, _ = benchmark_morton_optimized(base_pos, base_vel, base_masses, steps=1)
+    est_steps = int(round(TARGET_TRIAL_TIME_S / max(t_pilot, 1e-9)))
+    return int(np.clip(est_steps, MIN_STEPS, MAX_STEPS))
+
+
+def median_and_iqr(arr, axis=1):
+    """Returns (median, q25, q75) along the given axis."""
+    q25, med, q75 = np.percentile(arr, [25, 50, 75], axis=axis)
+    return med, q25, q75
 
 
 if __name__ == "__main__":
     # 1. Warm up all Numba JIT compilers so compilation time is excluded
     print("Warming up Numba JIT functions across all 3 implementations...")
-    _ = benchmark_bh2_original(16, steps=1)
-    _ = benchmark_morton_optimized(16, steps=1)
-    _ = benchmark_hilbert_optimized(16, steps=1)
+    w_pos, w_vel, w_masses = generate_initial_state(16)
+    _ = benchmark_bh2_original(w_pos, w_vel, w_masses, steps=1)
+    _ = benchmark_morton_optimized(w_pos, w_vel, w_masses, steps=1)
+    _ = benchmark_hilbert_optimized(w_pos, w_vel, w_masses, steps=1)
 
     # 2. Verify all three implementations compute the same physics
     verify_physical_equivalence(num_bodies=500, theta=THETA)
 
-    bh2_times = []
-    mo_times = []
-    ho_times = []
+    solvers = {
+        "bh2": benchmark_bh2_original,
+        "morton": benchmark_morton_optimized,
+        "hilbert": benchmark_hilbert_optimized,
+    }
 
-    print(f"\nRunning benchmark ({STEPS_PER_N} steps per N, theta={THETA}):")
+    n_count = len(N_VALUES)
+    tot_ms = {k: np.empty((n_count, NUM_TRIALS), dtype=np.float64) for k in solvers}
+    trav_ms = {k: np.empty((n_count, NUM_TRIALS), dtype=np.float64) for k in solvers}
+    steps_used = np.empty(n_count, dtype=np.int64)
+
+    print(
+        f"\nRunning benchmark ({NUM_TRIALS} interleaved trials per N, "
+        f"target={TARGET_TRIAL_TIME_S * 1e3:.0f} ms/trial, theta={THETA}):"
+    )
     header = (
-        f"{'N':>7} | {'BH2 Orig (ms)':>13} | {'Morton Opt (ms)':>15} | "
-        f"{'Hilbert Opt (ms)':>16} | {'Morton / BH2':>12} | "
-        f"{'Hilbert / BH2':>13} | {'Hilbert / Morton':>16}"
+        f"{'N':>7} | {'Steps':>5} | {'BH2 Med (ms)':>12} | {'Morton Med (ms)':>15} | "
+        f"{'Hilbert Med (ms)':>16} | {'M/H Total':>9} | {'M/H Trav':>8}"
     )
     print(header)
     print("-" * len(header))
 
-    for n in N_VALUES:
-        t_bh2 = benchmark_bh2_original(n, STEPS_PER_N) * 1e3
-        t_mo = benchmark_morton_optimized(n, STEPS_PER_N) * 1e3
-        t_ho = benchmark_hilbert_optimized(n, STEPS_PER_N) * 1e3
+    for i, n in enumerate(N_VALUES):
+        base_pos, base_vel, base_masses = generate_initial_state(n)
+        steps = choose_dynamic_steps(base_pos, base_vel, base_masses)
+        steps_used[i] = steps
 
-        bh2_times.append(t_bh2)
-        mo_times.append(t_mo)
-        ho_times.append(t_ho)
+        for trial in range(NUM_TRIALS):
+            order = TRIAL_ORDERS[trial % len(TRIAL_ORDERS)]
+            for key in order:
+                t_tot, t_tr = solvers[key](base_pos, base_vel, base_masses, steps)
+                tot_ms[key][i, trial] = t_tot * 1e3
+                trav_ms[key][i, trial] = t_tr * 1e3
 
-        speedup_mo = t_bh2 / t_mo
-        speedup_ho = t_bh2 / t_ho
-        ratio_hm = t_ho / t_mo
+        med_bh2 = np.median(tot_ms["bh2"][i])
+        med_mo = np.median(tot_ms["morton"][i])
+        med_ho = np.median(tot_ms["hilbert"][i])
+        med_ratio_tot = np.median(tot_ms["morton"][i] / tot_ms["hilbert"][i])
+        med_ratio_trav = np.median(trav_ms["morton"][i] / trav_ms["hilbert"][i])
 
         print(
-            f"{n:7d} | {t_bh2:13.3f} | {t_mo:15.3f} | "
-            f"{t_ho:16.3f} | {speedup_mo:11.2f}x | "
-            f"{speedup_ho:12.2f}x | {ratio_hm:15.3f}x"
+            f"{n:7d} | {steps:5d} | {med_bh2:12.3f} | {med_mo:15.3f} | "
+            f"{med_ho:16.3f} | {med_ratio_tot:8.3f}x | {med_ratio_trav:7.3f}x"
         )
 
     N_arr = np.array(N_VALUES, dtype=np.float64)
-    bh2_arr = np.array(bh2_times)
-    mo_arr = np.array(mo_times)
-    ho_arr = np.array(ho_times)
+
+    bh2_med, bh2_q25, bh2_q75 = median_and_iqr(tot_ms["bh2"])
+    mo_med, mo_q25, mo_q75 = median_and_iqr(tot_ms["morton"])
+    ho_med, ho_q25, ho_q75 = median_and_iqr(tot_ms["hilbert"])
+
+    # Paired per-trial speedup distributions
+    sp_mo_med, sp_mo_q25, sp_mo_q75 = median_and_iqr(tot_ms["bh2"] / tot_ms["morton"])
+    sp_ho_med, sp_ho_q25, sp_ho_q75 = median_and_iqr(tot_ms["bh2"] / tot_ms["hilbert"])
+
+    hm_tot_med, hm_tot_q25, hm_tot_q75 = median_and_iqr(tot_ms["morton"] / tot_ms["hilbert"])
+    hm_tr_med, hm_tr_q25, hm_tr_q75 = median_and_iqr(trav_ms["morton"] / trav_ms["hilbert"])
 
     # =========================================================================
-    # FIGURE 1: Execution Time Scaling (Linear and Log-Log)
+    # FIGURE 1: Execution Time Scaling (Linear and Log-Log, Median + IQR)
     # =========================================================================
     fig1, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 5.0))
 
     # Left Subplot: Linear Scale
-    ax1.plot(N_arr, bh2_arr, "o-", color="crimson", label=rf"Original Barnes-Hut ($\theta={THETA}$)")
-    ax1.plot(N_arr, mo_arr, "s-", color="C0", label=r"Morton Z-Order Pre-Order + Skip")
-    ax1.plot(N_arr, ho_arr, "^-", color="seagreen", label=r"Hilbert Curve Pre-Order + Skip")
+    ax1.plot(N_arr, bh2_med, "o-", color="crimson", label=rf"Original Barnes-Hut ($\theta={THETA}$)")
+    ax1.fill_between(N_arr, bh2_q25, bh2_q75, color="crimson", alpha=0.18)
+
+    ax1.plot(N_arr, mo_med, "s-", color="C0", label=r"Morton Z-Order Pre-Order + Skip")
+    ax1.fill_between(N_arr, mo_q25, mo_q75, color="C0", alpha=0.18)
+
+    ax1.plot(N_arr, ho_med, "^-", color="seagreen", label=r"Hilbert Curve Pre-Order + Skip")
+    ax1.fill_between(N_arr, ho_q25, ho_q75, color="seagreen", alpha=0.18)
+
     ax1.set_xlabel(r"Number of bodies $N$", fontsize=12)
-    ax1.set_ylabel(r"Average time per step (ms)", fontsize=12)
-    ax1.set_title(r"Execution Time per Timestep (Linear Scale)", fontsize=13)
+    ax1.set_ylabel(r"Median time per step (ms)", fontsize=12)
+    ax1.set_title(rf"Execution Time per Timestep (Linear, {NUM_TRIALS} trials, IQR)", fontsize=12.5)
     ax1.grid(True, linestyle="--", alpha=0.5)
     ax1.legend(fontsize=10)
 
     # Right Subplot: Log-Log Scale with Asymptotic Reference Slope
-    ax2.loglog(N_arr, bh2_arr, "o-", color="crimson", label=r"Original Barnes-Hut")
-    ax2.loglog(N_arr, mo_arr, "s-", color="C0", label=r"Morton Z-Order Pre-Order + Skip")
-    ax2.loglog(N_arr, ho_arr, "^-", color="seagreen", label=r"Hilbert Curve Pre-Order + Skip")
+    ax2.loglog(N_arr, bh2_med, "o-", color="crimson", label=r"Original Barnes-Hut")
+    ax2.fill_between(N_arr, bh2_q25, bh2_q75, color="crimson", alpha=0.18)
 
-    ref_nlogn = bh2_arr[-1] * (N_arr * np.log2(N_arr)) / (N_arr[-1] * np.log2(N_arr[-1]))
+    ax2.loglog(N_arr, mo_med, "s-", color="C0", label=r"Morton Z-Order Pre-Order + Skip")
+    ax2.fill_between(N_arr, mo_q25, mo_q75, color="C0", alpha=0.18)
+
+    ax2.loglog(N_arr, ho_med, "^-", color="seagreen", label=r"Hilbert Curve Pre-Order + Skip")
+    ax2.fill_between(N_arr, ho_q25, ho_q75, color="seagreen", alpha=0.18)
+
+    ref_nlogn = bh2_med[-1] * (N_arr * np.log2(N_arr)) / (N_arr[-1] * np.log2(N_arr[-1]))
     ax2.loglog(N_arr, ref_nlogn, "--", color="black", alpha=0.5, label=r"$\propto N \log N$ reference")
 
     ax2.set_xlabel(r"Number of bodies $N$", fontsize=12)
-    ax2.set_ylabel(r"Average time per step (ms)", fontsize=12)
-    ax2.set_title(r"Asymptotic Scaling (Log-Log Scale)", fontsize=13)
+    ax2.set_ylabel(r"Median time per step (ms)", fontsize=12)
+    ax2.set_title(r"Asymptotic Scaling (Log-Log Scale)", fontsize=12.5)
     ax2.grid(True, which="both", linestyle="--", alpha=0.5)
     ax2.legend(fontsize=10)
 
@@ -277,25 +358,33 @@ if __name__ == "__main__":
     # =========================================================================
     fig2, (ax3, ax4) = plt.subplots(1, 2, figsize=(12.5, 4.8))
 
-    # Left Subplot: Speedup relative to barnes_hut_2
-    ax3.semilogx(N_arr, bh2_arr / mo_arr, "s-", color="C0", label=r"Morton Optimized vs. Original BH2")
-    ax3.semilogx(N_arr, bh2_arr / ho_arr, "^-", color="seagreen", label=r"Hilbert Optimized vs. Original BH2")
+    # Left Subplot: Speedup relative to barnes_hut_2 (paired median + IQR)
+    ax3.semilogx(N_arr, sp_mo_med, "s-", color="C0", label=r"Morton Optimized vs. Original BH2")
+    ax3.fill_between(N_arr, sp_mo_q25, sp_mo_q75, color="C0", alpha=0.18)
+
+    ax3.semilogx(N_arr, sp_ho_med, "^-", color="seagreen", label=r"Hilbert Optimized vs. Original BH2")
+    ax3.fill_between(N_arr, sp_ho_q25, sp_ho_q75, color="seagreen", alpha=0.18)
+
     ax3.axhline(1.0, color="crimson", linestyle="--", alpha=0.6, label=r"Original BH2 baseline ($1.0\times$)")
     ax3.set_xlabel(r"Number of bodies $N$", fontsize=12)
     ax3.set_ylabel(r"Speedup ($T_{\mathrm{BH2}} / T_{\mathrm{SFC}}$)", fontsize=12)
-    ax3.set_title(rf"Speedup Over Original Barnes-Hut ($\theta={THETA}$)", fontsize=13)
+    ax3.set_title(rf"Speedup Over Original Barnes-Hut ($\theta={THETA}$, IQR)", fontsize=12.5)
     ax3.grid(True, which="both", linestyle="--", alpha=0.5)
     ax3.legend(fontsize=10)
 
-    # Right Subplot: Direct Speedup of Hilbert relative to Morton (T_Morton / T_Hilbert)
-    rel_speedup = mo_arr / ho_arr
-    ax4.semilogx(N_arr, rel_speedup, "D-", color="purple", label=r"$T_{\mathrm{Morton}} / T_{\mathrm{Hilbert}}$")
+    # Right Subplot: Direct Morton / Hilbert ratio (Full Step vs. Traversal Only)
+    ax4.semilogx(N_arr, hm_tot_med, "D-", color="purple", label=r"Full timestep ($T_{\mathrm{Morton}} / T_{\mathrm{Hilbert}}$)")
+    ax4.fill_between(N_arr, hm_tot_q25, hm_tot_q75, color="purple", alpha=0.16)
+
+    ax4.semilogx(N_arr, hm_tr_med, "o--", color="darkorange", label=r"Traversal only ($T_{\mathrm{Morton}} / T_{\mathrm{Hilbert}}$)")
+    ax4.fill_between(N_arr, hm_tr_q25, hm_tr_q75, color="darkorange", alpha=0.16)
+
     ax4.axhline(1.0, color="black", linestyle="--", alpha=0.6, label=r"Parity ($1.0\times$)")
     ax4.set_xlabel(r"Number of bodies $N$", fontsize=12)
     ax4.set_ylabel(r"Relative Speedup ($T_{\mathrm{Morton}} / T_{\mathrm{Hilbert}}$)", fontsize=12)
-    ax4.set_title(r"Direct Comparison: Hilbert vs. Morton ($>1$: Hilbert faster)", fontsize=13)
+    ax4.set_title(r"Direct Comparison: Hilbert vs. Morton ($>1$: Hilbert faster)", fontsize=12.5)
     ax4.grid(True, which="both", linestyle="--", alpha=0.5)
-    ax4.legend(fontsize=10)
+    ax4.legend(fontsize=9.5)
 
     plt.tight_layout()
     fig2.savefig("morton_hilbert_speedup.pdf", bbox_inches="tight")
