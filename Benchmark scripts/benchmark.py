@@ -2,7 +2,7 @@ import time
 import numpy as np
 import matplotlib.pyplot as plt
 
-# Import the @njit functions from your two simulation scripts
+# Import the @njit functions from the simulation scripts
 from barnes_hut_2 import (
     create_quadtree,
     get_accelerations_and_pe as bh_get_accel_and_pe
@@ -11,7 +11,7 @@ from brute_force_1 import (
     get_accelerations_and_pe as bf_get_accel_and_pe
 )
 
-# Match thesis figure typography from Barnes Hut tree visual.py
+# Match thesis figure typography
 plt.rcParams['mathtext.fontset'] = 'cm'
 plt.rcParams['font.family'] = 'serif'
 
