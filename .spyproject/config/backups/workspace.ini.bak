@@ -4,7 +4,7 @@ save_data_on_exit = True
 save_history = True
 save_non_project_files = False
 project_type = 'empty-project-type'
-recent_files = ['Benchmark scripts\\benchmark_accuracy_3d.py']
+recent_files = ['Simulation scripts\\barnes_hut_hilbert_optimized.py', 'Simulation scripts\\barnes_hut_morton_optimized.py']
 
 [main]
 version = 0.2.0
