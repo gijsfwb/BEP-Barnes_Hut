@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nbody"
+version = "0.1.0"
+description = "2D Gravitational N-Body Barnes-Hut and Space-Filling Curve Package (Bachelor Thesis)"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "numba",
+    "matplotlib",
+]
+
+[tool.setuptools.packages.find]
+include = ["nbody*"]

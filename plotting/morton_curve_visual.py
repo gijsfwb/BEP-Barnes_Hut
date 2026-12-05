@@ -58,7 +58,7 @@ for idx, k in enumerate(range(1, 5)):
 
     # Cell centers in [0, 1]^2 with y inverted so row 0 is at the top (literal Z)
     x = (ix + 0.5) / n
-    y = 1 - (iy + 0.5) / n
+    y = 1.0 - (iy + 0.5) / n
 
     ax.plot(
         x, y,
@@ -95,8 +95,6 @@ morton_norm = morton_grid.astype(np.float64) / float(n_pix * n_pix - 1)
 
 fig2, ax2 = plt.subplots(figsize=(6.2, 5.4))
 
-# 'coolwarm' transitions smoothly from blue (0) to red (1);
-# 'RdBu_r' or 'bwr' are direct alternatives for higher contrast.
 im = ax2.imshow(
     morton_norm,
     cmap='coolwarm',

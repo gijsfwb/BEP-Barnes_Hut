@@ -1,8 +1,13 @@
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
 .spyproject/
+build/
+dist/
 *.npy
 *.npz
 *.h5
 *.mp4
 *.png
+
