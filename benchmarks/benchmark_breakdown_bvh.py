@@ -1,5 +1,5 @@
 """Interleaved per-phase timing breakdown and traversal-work diagnostics:
-Morton QT vs Hilbert QT vs Morton 4-ary BVH vs Hilbert 4-ary BVH."""
+Morton QT vs Hilbert QT vs Hilbert Quartile BVH vs Hilbert 1D-SAH BVH."""
 
 import time
 import numpy as np
@@ -21,7 +21,11 @@ from nbody.forces import get_accelerations_and_pe_preorder
 from nbody.initial_conditions import generate_initial_state
 from nbody.integrators import compute_bounds, step_symplectic_euler
 from nbody.sfc import argsort_and_permute, compute_hilbert_codes, compute_morton_codes
-from nbody.trees import create_bvh_quartile_4ary, create_quadtree_sfc
+from nbody.trees import (
+    create_bvh_quartile_4ary,
+    create_bvh_sah_4ary,
+    create_quadtree_sfc,
+)
 
 # Match thesis figure typography
 plt.rcParams["mathtext.fontset"] = "cm"
@@ -34,18 +38,18 @@ TARGET_TRIAL_TIME_S = 0.2
 MIN_STEPS = 5
 MAX_STEPS = 200
 
-VARIANT_KEYS = ("morton_qt", "hilbert_qt", "morton_bvh", "hilbert_bvh")
+VARIANT_KEYS = ("morton_qt", "hilbert_qt", "hilbert_bvh_q", "hilbert_bvh_sah")
 VARIANT_LABELS = [
     "Morton\nQuadtree",
     "Hilbert\nQuadtree",
-    "Morton\n4-ary BVH",
-    "Hilbert\n4-ary BVH",
+    "Hilbert\nQuartile BVH",
+    "Hilbert\n1D-SAH BVH",
 ]
 VARIANT_SHORT = {
     "morton_qt": "Morton QT",
     "hilbert_qt": "Hilbert QT",
-    "morton_bvh": "Morton 4-ary BVH",
-    "hilbert_bvh": "Hilbert 4-ary BVH",
+    "hilbert_bvh_q": "Hilbert Quart BVH",
+    "hilbert_bvh_sah": "Hilbert SAH BVH",
 }
 PHASE_LABELS = [
     "SFC Indexing",
@@ -57,11 +61,19 @@ PHASE_LABELS = [
 PHASE_COLORS = ["#8e44ad", "#e67e22", "#2980b9", "#c0392b", "#7f8c8d"]
 
 TRIAL_ORDERS = [
-    ("morton_qt", "hilbert_qt", "morton_bvh", "hilbert_bvh"),
-    ("hilbert_qt", "morton_bvh", "hilbert_bvh", "morton_qt"),
-    ("morton_bvh", "hilbert_bvh", "morton_qt", "hilbert_qt"),
-    ("hilbert_bvh", "morton_qt", "hilbert_qt", "morton_bvh"),
+    ("morton_qt", "hilbert_qt", "hilbert_bvh_q", "hilbert_bvh_sah"),
+    ("hilbert_qt", "hilbert_bvh_q", "hilbert_bvh_sah", "morton_qt"),
+    ("hilbert_bvh_q", "hilbert_bvh_sah", "morton_qt", "hilbert_qt"),
+    ("hilbert_bvh_sah", "morton_qt", "hilbert_qt", "hilbert_bvh_q"),
 ]
+
+# Maps each variant to (SFC code function, tree builder kind)
+VARIANT_SPECS = {
+    "morton_qt": (compute_morton_codes, "qt"),
+    "hilbert_qt": (compute_hilbert_codes, "qt"),
+    "hilbert_bvh_q": (compute_hilbert_codes, "bvh_quartile"),
+    "hilbert_bvh_sah": (compute_hilbert_codes, "bvh_sah"),
+}
 
 
 @njit
@@ -95,7 +107,7 @@ def count_traversal_work(tree, positions, softening=SOFTENING):
     return total_visits, total_interactions
 
 
-def _profile_variant(base_pos, base_vel, base_masses, steps, code_fn, is_bvh):
+def _profile_variant(base_pos, base_vel, base_masses, steps, code_fn, builder_kind):
     """Profile per-step phase timings (ms): [index, sort, build, traverse, other]."""
     pos, vel, masses = base_pos.copy(), base_vel.copy(), base_masses.copy()
     t_idx = t_sort = t_build = t_trav = t_other = 0.0
@@ -108,10 +120,14 @@ def _profile_variant(base_pos, base_vel, base_masses, steps, code_fn, is_bvh):
         t2 = time.perf_counter()
         pos, vel, masses, codes, _ = argsort_and_permute(pos, vel, masses, codes)
         t3 = time.perf_counter()
-        if is_bvh:
-            tree = create_bvh_quartile_4ary(pos, masses, THETA)
-        else:
+        if builder_kind == "qt":
             tree = create_quadtree_sfc(pos, masses, codes, size, THETA)
+        elif builder_kind == "bvh_quartile":
+            tree = create_bvh_quartile_4ary(pos, masses, THETA)
+        elif builder_kind == "bvh_sah":
+            tree = create_bvh_sah_4ary(pos, masses, THETA)
+        else:
+            raise ValueError(f"Unknown builder_kind: {builder_kind!r}")
         t4 = time.perf_counter()
         accel, _ = get_accelerations_and_pe_preorder(tree, pos, masses, G, SOFTENING)
         t5 = time.perf_counter()
@@ -127,30 +143,28 @@ def _profile_variant(base_pos, base_vel, base_masses, steps, code_fn, is_bvh):
     return np.array([t_idx, t_sort, t_build, t_trav, t_other]) * (1e3 / steps)
 
 
-VARIANT_SPECS = {
-    "morton_qt": (compute_morton_codes, False),
-    "hilbert_qt": (compute_hilbert_codes, False),
-    "morton_bvh": (compute_morton_codes, True),
-    "hilbert_bvh": (compute_hilbert_codes, True),
-}
-
-
-def measure_tree_stats(base_pos, base_vel, base_masses, code_fn, is_bvh):
+def measure_tree_stats(base_pos, base_vel, base_masses, code_fn, builder_kind):
     """Untimed single-step structural and traversal-work metrics."""
     min_x, min_y, size = compute_bounds(base_pos)
     codes = code_fn(base_pos, min_x, min_y, size)
     p_s, _, m_s, c_s, _ = argsort_and_permute(base_pos, base_vel, base_masses, codes)
-    if is_bvh:
-        tree = create_bvh_quartile_4ary(p_s, m_s, THETA)
-    else:
+    if builder_kind == "qt":
         tree = create_quadtree_sfc(p_s, m_s, c_s, size, THETA)
+    elif builder_kind == "bvh_quartile":
+        tree = create_bvh_quartile_4ary(p_s, m_s, THETA)
+    elif builder_kind == "bvh_sah":
+        tree = create_bvh_sah_4ary(p_s, m_s, THETA)
+    else:
+        raise ValueError(f"Unknown builder_kind: {builder_kind!r}")
     visits, interactions = count_traversal_work(tree, p_s, SOFTENING)
     return len(tree), int(visits), int(interactions)
 
 
 def choose_dynamic_steps(base_pos, base_vel, base_masses):
-    code_fn, is_bvh = VARIANT_SPECS["morton_qt"]
-    t_pilot_ms = np.sum(_profile_variant(base_pos, base_vel, base_masses, 1, code_fn, is_bvh))
+    code_fn, builder_kind = VARIANT_SPECS["morton_qt"]
+    t_pilot_ms = np.sum(
+        _profile_variant(base_pos, base_vel, base_masses, 1, code_fn, builder_kind)
+    )
     est_steps = int(round((TARGET_TRIAL_TIME_S * 1e3) / max(t_pilot_ms, 1e-6)))
     return int(np.clip(est_steps, MIN_STEPS, MAX_STEPS))
 
@@ -159,9 +173,9 @@ if __name__ == "__main__":
     print("Warming up Numba JIT kernels...")
     w_pos, w_vel, w_masses = generate_initial_state(16)
     for key in VARIANT_KEYS:
-        code_fn, is_bvh = VARIANT_SPECS[key]
-        _profile_variant(w_pos, w_vel, w_masses, 1, code_fn, is_bvh)
-        measure_tree_stats(w_pos, w_vel, w_masses, code_fn, is_bvh)
+        code_fn, builder_kind = VARIANT_SPECS[key]
+        _profile_variant(w_pos, w_vel, w_masses, 1, code_fn, builder_kind)
+        measure_tree_stats(w_pos, w_vel, w_masses, code_fn, builder_kind)
 
     results = {}
     work_stats = {}
@@ -174,9 +188,9 @@ if __name__ == "__main__":
         trials = {k: np.empty((NUM_TRIALS, 5), dtype=np.float64) for k in VARIANT_KEYS}
         for t in range(NUM_TRIALS):
             for key in TRIAL_ORDERS[t % len(TRIAL_ORDERS)]:
-                code_fn, is_bvh = VARIANT_SPECS[key]
+                code_fn, builder_kind = VARIANT_SPECS[key]
                 trials[key][t] = _profile_variant(
-                    base_pos, base_vel, base_masses, steps, code_fn, is_bvh
+                    base_pos, base_vel, base_masses, steps, code_fn, builder_kind
                 )
 
         mat = np.vstack([np.median(trials[k], axis=0) for k in VARIANT_KEYS])
@@ -184,8 +198,8 @@ if __name__ == "__main__":
 
         stats_n = {}
         for key in VARIANT_KEYS:
-            code_fn, is_bvh = VARIANT_SPECS[key]
-            stats_n[key] = measure_tree_stats(base_pos, base_vel, base_masses, code_fn, is_bvh)
+            code_fn, builder_kind = VARIANT_SPECS[key]
+            stats_n[key] = measure_tree_stats(base_pos, base_vel, base_masses, code_fn, builder_kind)
         work_stats[n] = stats_n
 
         # Table 1: Per-phase timings
@@ -203,7 +217,7 @@ if __name__ == "__main__":
                 f"{row[3]:9.3f} | {row[4]:6.3f} | {tot:10.3f} | {trav_pct:5.1f}%"
             )
 
-        # Table 2: Traversal work diagnostics (isolates geometry vs. cache/bug)
+        # Table 2: Traversal work diagnostics
         print(
             f"\n{'Variant':<18} | {'Nodes':>8} | {'Visits/body':>11} | "
             f"{'Inter/body':>10} | {'Visit Ratio':>11} | {'ns/visit':>8}"
@@ -261,7 +275,7 @@ if __name__ == "__main__":
 
     fig1.legend(loc="upper center", bbox_to_anchor=(0.5, 0.99), ncol=5, fontsize=10, frameon=True)
     plt.tight_layout(rect=[0, 0, 1, 0.94])
-    fig1.savefig(FIGURES_OUT_DIR / "benchmark_phase_breakdown_bvh.pdf", bbox_inches="tight")
+    fig1.savefig(FIGURES_OUT_DIR / "benchmark_phase_breakdown_bvh_sah.pdf", bbox_inches="tight")
 
     # -----------------------------------------------------------------------
     # Figure 2: Non-Traversal Overhead Only
@@ -303,5 +317,5 @@ if __name__ == "__main__":
 
     fig2.legend(loc="upper center", bbox_to_anchor=(0.5, 0.99), ncol=4, fontsize=10, frameon=True)
     plt.tight_layout(rect=[0, 0, 1, 0.94])
-    fig2.savefig(FIGURES_OUT_DIR / "benchmark_overhead_breakdown_bvh.pdf", bbox_inches="tight")
+    fig2.savefig(FIGURES_OUT_DIR / "benchmark_overhead_breakdown_bvh_sah.pdf", bbox_inches="tight")
     plt.show()

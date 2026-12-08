@@ -22,6 +22,7 @@ from nbody.trees import (
     create_quadtree_sfc,
     create_quadtree_sfc_with_ranges,
     refit_quadtree,
+    create_bvh_sah_4ary
 )
 
 
@@ -102,6 +103,14 @@ def test_theta_zero_matches_brute_force():
     a[order] = a_s
     assert np.max(np.linalg.norm(a - a_bf, axis=1) / a_norm) < 1e-13
     assert abs(pe - pe_bf) / abs(pe_bf) < 1e-13
+    t_sah = create_bvh_sah_4ary(p_s, m_s, 0.0)
+    a_s, pe = get_accelerations_and_pe_preorder(t_sah, p_s, m_s, G, SOFTENING)
+    a = np.empty_like(a_s)
+    a[order] = a_s
+    assert np.max(np.linalg.norm(a - a_bf, axis=1) / a_norm) < 1e-13
+    assert abs(pe - pe_bf) / abs(pe_bf) < 1e-13
+    
+    
 
 
 def test_refit_matches_fresh_tree_on_static_positions():

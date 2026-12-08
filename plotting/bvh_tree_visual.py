@@ -17,14 +17,67 @@ class Particle:
         self.pid = pid
 
 
-# 2. 4-ary Quartile BVH Data Structure (matches nbody.trees.create_bvh_quartile_4ary)
+# 2. 1D Perimeter-SAH Split Helper (mirrors nbody.trees._find_best_split_1d_sah)
+def _find_best_split_1d_sah_py(particles):
+    n = len(particles)
+    suf = [None] * n
+    sx0 = sx1 = particles[-1].x
+    sy0 = sy1 = particles[-1].y
+    suf[-1] = (sx0, sx1, sy0, sy1)
+
+    for i in range(n - 2, -1, -1):
+        p = particles[i]
+        if p.x < sx0:
+            sx0 = p.x
+        elif p.x > sx1:
+            sx1 = p.x
+        if p.y < sy0:
+            sy0 = p.y
+        elif p.y > sy1:
+            sy1 = p.y
+        suf[i] = (sx0, sx1, sy0, sy1)
+
+    mid_target = n // 2
+    if (sx1 - sx0) + (sy1 - sy0) <= 0.0:
+        return mid_target
+
+    px0 = px1 = particles[0].x
+    py0 = py1 = particles[0].y
+    best_split = mid_target
+    best_cost = float("inf")
+
+    for m in range(1, n):
+        p_l = (px1 - px0) + (py1 - py0)
+        rx0, rx1, ry0, ry1 = suf[m]
+        p_r = (rx1 - rx0) + (ry1 - ry0)
+        cost = m * p_l + (n - m) * p_r
+
+        if cost < best_cost or (
+            cost == best_cost and abs(m - mid_target) < abs(best_split - mid_target)
+        ):
+            best_cost = cost
+            best_split = m
+
+        p = particles[m]
+        if p.x < px0:
+            px0 = p.x
+        elif p.x > px1:
+            px1 = p.x
+        if p.y < py0:
+            py0 = p.y
+        elif p.y > py1:
+            py1 = p.y
+
+    return best_split
+
+
+# 3. 4-ary BVH Data Structure (supports mode="quartile" and mode="sah")
 class BVHNode:
     def __init__(self, particles, depth=0):
         self.particles = particles
         self.depth = depth
         self.children = []
 
-        # Aggregate mass, CoM, and tight AABB
         self.total_mass = sum(p.mass for p in particles)
         self.com_x = sum(p.x * p.mass for p in particles) / self.total_mass
         self.com_y = sum(p.y * p.mass for p in particles) / self.total_mass
@@ -35,26 +88,46 @@ class BVHNode:
         self.y_max = max(p.y for p in particles)
         self.s_box = max(self.x_max - self.x_min, self.y_max - self.y_min)
 
-        # Plotting coordinates for tree graph
         self.plot_x = 0.0
         self.plot_y = 0.0
 
-    def subdivide(self):
+    def subdivide(self, mode="quartile"):
         count = len(self.particles)
         if count <= 1:
             return
 
-        # Exact quartile slicing rule from create_bvh_quartile_4ary
-        k = 4 if count >= 4 else count
-        for child_i in range(k):
-            c_start = (child_i * count) // k
-            c_end = ((child_i + 1) * count) // k
+        if mode == "quartile":
+            k = 4 if count >= 4 else count
+            ranges = [
+                ((child_i * count) // k, ((child_i + 1) * count) // k)
+                for child_i in range(k)
+            ]
+        elif mode == "sah":
+            if count <= 4:
+                ranges = [(i, i + 1) for i in range(count)]
+            else:
+                mid = _find_best_split_1d_sah_py(self.particles)
+                ranges = []
+                if mid > 1:
+                    s1 = _find_best_split_1d_sah_py(self.particles[:mid])
+                    ranges.extend([(0, s1), (s1, mid)])
+                else:
+                    ranges.append((0, mid))
+                if count - mid > 1:
+                    s3 = mid + _find_best_split_1d_sah_py(self.particles[mid:])
+                    ranges.extend([(mid, s3), (s3, count)])
+                else:
+                    ranges.append((mid, count))
+        else:
+            raise ValueError(f"Unknown BVH mode: {mode!r}")
+
+        for c_start, c_end in ranges:
             child = BVHNode(self.particles[c_start:c_end], depth=self.depth + 1)
-            child.subdivide()
+            child.subdivide(mode=mode)
             self.children.append(child)
 
 
-# 3. Space-Filling Curve Keys (Visual Conventions from Barnes Hut tree visual.py)
+# 4. Space-Filling Curve Keys (Visual Conventions from Barnes Hut tree visual.py)
 def morton_key_nw(x, y, bits=16):
     """Morton Z-order key on [0, 1)^2 starting in NW: NW (0) -> NE (1) -> SW (2) -> SE (3)."""
     n = 1 << bits
@@ -89,9 +162,9 @@ def hilbert_key_sw(x, y, bits=16):
     return h
 
 
-def build_bvh(particles):
+def build_bvh(particles, mode="quartile"):
     root = BVHNode(particles, depth=0)
-    root.subdivide()
+    root.subdivide(mode=mode)
     return root
 
 
@@ -115,7 +188,7 @@ def tree_summary(root):
     return nodes[0], leaves[0], max_d[0]
 
 
-# 4. Plotting Helpers
+# 5. Plotting Helpers
 DEPTH_COLORS = {
     0: "#555555",  # Root AABB (dashed)
     1: "#7e22ce",  # Depth 1 (purple)
@@ -224,7 +297,6 @@ def save_bvh_subdivision_figure(
     ax.set_xlabel("$x$", fontsize=14)
     ax.set_ylabel("$y$", fontsize=14)
 
-    # Optional faint SFC path connecting consecutive sorted bodies (1 -> 2 -> ... -> N)
     if show_sfc_path:
         ax.plot(
             [p.x for p in particles],
@@ -278,14 +350,14 @@ def save_bvh_subdivision_figure(
 
     if show_depth_legend:
         _, _, max_d = tree_summary(root)
-        # Internal nodes exist up to depth max_d - 1
         handles = [
             Line2D([0], [0], color=DEPTH_COLORS[0], lw=1.0, ls="--", label="Depth 0 (Root)"),
         ]
-        for d in range(1, max_d):
+        for d in range(1, min(max_d, 5)):
             c = DEPTH_COLORS.get(d, DEPTH_COLORS[4])
             lw = max(0.7, (1.75 - 0.35 * (d - 1)) * lw_scale)
-            handles.append(Line2D([0], [0], color=c, lw=lw, ls="-", label=f"Depth {d}"))
+            lbl = f"Depth {d}+" if d == 4 and max_d > 5 else f"Depth {d}"
+            handles.append(Line2D([0], [0], color=c, lw=lw, ls="-", label=lbl))
         ax.legend(
             handles=handles,
             loc="lower right",
@@ -298,7 +370,7 @@ def save_bvh_subdivision_figure(
     return fig
 
 
-def save_bvh_tree_figure(root, filename):
+def save_bvh_tree_figure(root, filename, edge_prefix="Q"):
     leaf_counter = [0]
     max_tree_depth = [0]
 
@@ -317,7 +389,8 @@ def save_bvh_tree_figure(root, filename):
     assign_positions(root)
 
     total_leaves = leaf_counter[0]
-    fig, ax = plt.subplots(figsize=(10.5, 4.4))
+    fig_h = max(4.4, 1.45 * max_tree_depth[0] + 1.5)
+    fig, ax = plt.subplots(figsize=(10.5, fig_h))
     ax.set_xlim(-0.7, total_leaves - 0.3)
     ax.set_ylim(-max_tree_depth[0] * 1.15 - 0.45, 0.45)
     ax.axis("off")
@@ -375,11 +448,11 @@ def save_bvh_tree_figure(root, filename):
 
             mid_x = 0.38 * x0 + 0.62 * x1
             mid_y = 0.38 * y0 + 0.62 * y1
-            edge_label = f"$Q_{i + 1}$" if len(node.children) == 4 else f"$C_{i + 1}$"
+            prefix = edge_prefix if len(node.children) == 4 else "C"
             ax.text(
                 mid_x,
                 mid_y,
-                edge_label,
+                f"${prefix}_{i + 1}$",
                 fontsize=font_sz * 0.85,
                 ha="center",
                 va="center",
@@ -393,7 +466,7 @@ def save_bvh_tree_figure(root, filename):
     return fig
 
 
-# 5. Scene 1: 9 Bodies (identical coordinates to Barnes Hut tree visual.py)
+# 6. Scene 1: 9 Bodies (identical coordinates to Barnes Hut tree visual.py)
 coords_and_masses_random = [
     (0.72, 0.25, 1.3),  # SE
     (0.35, 0.82, 0.8),  # NW
@@ -406,36 +479,37 @@ coords_and_masses_random = [
     (0.12, 0.14, 0.9),  # SW
 ]
 
-# A. Hilbert-Sorted 4-ary BVH (SW-start)
 coords_hilbert_9 = sorted(coords_and_masses_random, key=lambda c: hilbert_key_sw(c[0], c[1]))
 particles_hilbert_9 = [Particle(x, y, m, i + 1) for i, (x, y, m) in enumerate(coords_hilbert_9)]
-root_hilbert_9 = build_bvh(particles_hilbert_9)
-save_bvh_subdivision_figure(
-    root_hilbert_9,
-    particles_hilbert_9,
-    "bvh_subdivision_hilbert.pdf",
-    numbered=True,
-    show_sfc_path=True,
-    shade_depth1=True,
-)
-save_bvh_tree_figure(root_hilbert_9, "bvh_tree_hilbert.pdf")
 
-# B. Morton-Sorted 4-ary BVH (NW-start)
 coords_morton_9 = sorted(coords_and_masses_random, key=lambda c: morton_key_nw(c[0], c[1]))
 particles_morton_9 = [Particle(x, y, m, i + 1) for i, (x, y, m) in enumerate(coords_morton_9)]
-root_morton_9 = build_bvh(particles_morton_9)
+
+# A. Quartile BVH (9 bodies)
+root_hilbert_q9 = build_bvh(particles_hilbert_9, mode="quartile")
 save_bvh_subdivision_figure(
-    root_morton_9,
-    particles_morton_9,
-    "bvh_subdivision_morton.pdf",
-    numbered=True,
-    show_sfc_path=True,
-    shade_depth1=True,
+    root_hilbert_q9, particles_hilbert_9, "bvh_subdivision_hilbert.pdf",
+    numbered=True, show_sfc_path=True, shade_depth1=True,
 )
-save_bvh_tree_figure(root_morton_9, "bvh_tree_morton.pdf")
+save_bvh_tree_figure(root_hilbert_q9, "bvh_tree_hilbert.pdf", edge_prefix="Q")
+
+root_morton_q9 = build_bvh(particles_morton_9, mode="quartile")
+save_bvh_subdivision_figure(
+    root_morton_q9, particles_morton_9, "bvh_subdivision_morton.pdf",
+    numbered=True, show_sfc_path=True, shade_depth1=True,
+)
+save_bvh_tree_figure(root_morton_q9, "bvh_tree_morton.pdf", edge_prefix="Q")
+
+# B. 1D-SAH BVH (9 bodies, Hilbert-sorted)
+root_hilbert_sah9 = build_bvh(particles_hilbert_9, mode="sah")
+save_bvh_subdivision_figure(
+    root_hilbert_sah9, particles_hilbert_9, "bvh_sah_subdivision_hilbert.pdf",
+    numbered=True, show_sfc_path=True, shade_depth1=True,
+)
+save_bvh_tree_figure(root_hilbert_sah9, "bvh_sah_tree_hilbert.pdf", edge_prefix="C")
 
 
-# 6. Scene 2: 100 Bodies (identical seed and distribution to Barnes Hut tree visual.py)
+# 7. Scene 2: 100 Bodies (identical seed and distribution to Barnes Hut tree visual.py)
 rng = np.random.default_rng(42)
 cluster_1 = rng.normal(loc=[0.32, 0.35], scale=0.10, size=(55, 2))
 cluster_2 = rng.normal(loc=[0.74, 0.72], scale=0.07, size=(25, 2))
@@ -444,34 +518,13 @@ pts_100 = np.clip(np.vstack([cluster_1, cluster_2, background]), 0.02, 0.98)
 masses_100 = rng.uniform(0.5, 1.5, size=100)
 raw_100 = [(float(x), float(y), float(m)) for (x, y), m in zip(pts_100, masses_100)]
 
-# A. 100-Body Hilbert BVH
 sorted_h_100 = sorted(raw_100, key=lambda c: hilbert_key_sw(c[0], c[1]))
 particles_h_100 = [Particle(x, y, m) for x, y, m in sorted_h_100]
-root_h_100 = build_bvh(particles_h_100)
-save_bvh_subdivision_figure(
-    root_h_100,
-    particles_h_100,
-    "bvh_subdivision_100_hilbert.pdf",
-    numbered=False,
-    show_sfc_path=False,
-    shade_depth1=False,
-    show_depth_legend=True,
-    lw_scale=0.85,
-    com_size=4.5,
-    com_lw=0.9,
-    com_alpha=0.75,
-    mass_scale=22,
-    edge_lw=0.6,
-)
 
-# B. 100-Body Morton BVH
 sorted_m_100 = sorted(raw_100, key=lambda c: morton_key_nw(c[0], c[1]))
 particles_m_100 = [Particle(x, y, m) for x, y, m in sorted_m_100]
-root_m_100 = build_bvh(particles_m_100)
-save_bvh_subdivision_figure(
-    root_m_100,
-    particles_m_100,
-    "bvh_subdivision_100_morton.pdf",
+
+sub100_kwargs = dict(
     numbered=False,
     show_sfc_path=False,
     shade_depth1=False,
@@ -484,13 +537,24 @@ save_bvh_subdivision_figure(
     edge_lw=0.6,
 )
 
-n9, l9, d9 = tree_summary(root_hilbert_9)
-n100, l100, d100 = tree_summary(root_h_100)
-print(f"9-body 4-ary BVH:   {n9} total nodes ({l9} leaves, 0 empty), max depth = {d9}")
-print(f"100-body 4-ary BVH: {n100} total nodes ({l100} leaves, 0 empty), max depth = {d100}")
-print(
-    "Saved: bvh_subdivision_hilbert.pdf, bvh_tree_hilbert.pdf, "
-    "bvh_subdivision_morton.pdf, bvh_tree_morton.pdf, "
-    "bvh_subdivision_100_hilbert.pdf, and bvh_subdivision_100_morton.pdf"
-)
+# A. Quartile BVH (100 bodies)
+root_h_q100 = build_bvh(particles_h_100, mode="quartile")
+save_bvh_subdivision_figure(root_h_q100, particles_h_100, "bvh_subdivision_100_hilbert.pdf", **sub100_kwargs)
+
+root_m_q100 = build_bvh(particles_m_100, mode="quartile")
+save_bvh_subdivision_figure(root_m_q100, particles_m_100, "bvh_subdivision_100_morton.pdf", **sub100_kwargs)
+
+# B. 1D-SAH BVH (100 bodies, Hilbert-sorted)
+root_h_sah100 = build_bvh(particles_h_100, mode="sah")
+save_bvh_subdivision_figure(root_h_sah100, particles_h_100, "bvh_sah_subdivision_100_hilbert.pdf", **sub100_kwargs)
+
+for label, r in [
+    ("9-body Quartile (Hilbert)", root_hilbert_q9),
+    ("9-body 1D-SAH   (Hilbert)", root_hilbert_sah9),
+    ("100-body Quartile (Hilbert)", root_h_q100),
+    ("100-body 1D-SAH   (Hilbert)", root_h_sah100),
+]:
+    n_tot, n_leaf, max_d = tree_summary(r)
+    print(f"{label:<28}: {n_tot:3d} nodes ({n_leaf:3d} leaves), max depth = {max_d}")
+
 plt.show()

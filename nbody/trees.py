@@ -555,3 +555,245 @@ def create_bvh_quartile_4ary(positions, masses, theta):
             sp += 1
 
     return tree[:node_counter]
+
+
+
+# ===========================================================================
+# 5. 4-ary 1D-SAH BVH (5 columns, two-stage binary perimeter-SAH, O(N log N))
+# ===========================================================================
+
+
+@njit
+def _find_best_split_1d_sah(positions, start, end, suf_aabb):
+    """Find split index m in (start, end) minimizing n_L * P(B_L) + n_R * P(B_R)."""
+    last = end - 1
+    sx0 = positions[last, 0]
+    sx1 = sx0
+    sy0 = positions[last, 1]
+    sy1 = sy0
+    suf_aabb[last, 0] = sx0
+    suf_aabb[last, 1] = sx1
+    suf_aabb[last, 2] = sy0
+    suf_aabb[last, 3] = sy1
+
+    for i in range(last - 1, start - 1, -1):
+        x = positions[i, 0]
+        y = positions[i, 1]
+        if x < sx0:
+            sx0 = x
+        elif x > sx1:
+            sx1 = x
+        if y < sy0:
+            sy0 = y
+        elif y > sy1:
+            sy1 = y
+        suf_aabb[i, 0] = sx0
+        suf_aabb[i, 1] = sx1
+        suf_aabb[i, 2] = sy0
+        suf_aabb[i, 3] = sy1
+
+    mid_target = (start + end) >> 1
+    if (sx1 - sx0) + (sy1 - sy0) <= 0.0:
+        return mid_target
+
+    px0 = positions[start, 0]
+    px1 = px0
+    py0 = positions[start, 1]
+    py1 = py0
+
+    best_split = mid_target
+    best_cost = np.inf
+
+    for m in range(start + 1, end):
+        p_l = (px1 - px0) + (py1 - py0)
+        p_r = (suf_aabb[m, 1] - suf_aabb[m, 0]) + (suf_aabb[m, 3] - suf_aabb[m, 2])
+        cost = (m - start) * p_l + (end - m) * p_r
+
+        if cost < best_cost or (
+            cost == best_cost and abs(m - mid_target) < abs(best_split - mid_target)
+        ):
+            best_cost = cost
+            best_split = m
+
+        x = positions[m, 0]
+        y = positions[m, 1]
+        if x < px0:
+            px0 = x
+        elif x > px1:
+            px1 = x
+        if y < py0:
+            py0 = y
+        elif y > py1:
+            py1 = y
+
+    return best_split
+
+
+@njit
+def create_bvh_sah_4ary(positions, masses, theta, use_bmax=False):
+    """Build a 4-ary BVH over SFC-sorted bodies using two-stage 1D perimeter-SAH splits."""
+    num_bodies = len(positions)
+    if num_bodies == 0:
+        return np.empty((0, PREORDER_NUM_COLS), dtype=np.float64)
+
+    max_nodes = max(num_bodies * 2 + 4, 16)
+    tree = np.empty((max_nodes, PREORDER_NUM_COLS), dtype=np.float64)
+    aabb = np.empty((max_nodes, 4), dtype=np.float64)      # [min_x, max_x, min_y, max_y]
+    suf_aabb = np.empty((num_bodies, 4), dtype=np.float64)  # Reusable suffix AABB scratch
+
+    eff_theta = theta if theta > 1e-12 else 1e-12
+    inv_theta_sq = 1.0 / (eff_theta * eff_theta)
+
+    max_sah_depth = 60
+    stack_start = np.empty(512, dtype=np.int64)
+    stack_end = np.empty(512, dtype=np.int64)
+    stack_depth = np.empty(512, dtype=np.int64)
+
+    stack_start[0] = 0
+    stack_end[0] = num_bodies
+    stack_depth[0] = 0
+    sp = 1
+    node_counter = 0
+
+    while sp > 0:
+        sp -= 1
+        start = stack_start[sp]
+        end = stack_end[sp]
+        depth = stack_depth[sp]
+
+        # Completion marker: aggregate mass, CoM, tight AABB, and crit_r2 from direct children
+        if start == -1:
+            p = end
+            tree[p, SKIP_IDX] = float(node_counter)
+
+            c = p + 1
+            total_mass = 0.0
+            wx = 0.0
+            wy = 0.0
+            min_x = aabb[c, 0]
+            max_x = aabb[c, 1]
+            min_y = aabb[c, 2]
+            max_y = aabb[c, 3]
+
+            while c < node_counter:
+                cm = tree[c, MASS_IDX]
+                total_mass += cm
+                wx += tree[c, COM_X_IDX] * cm
+                wy += tree[c, COM_Y_IDX] * cm
+                if aabb[c, 0] < min_x:
+                    min_x = aabb[c, 0]
+                if aabb[c, 1] > max_x:
+                    max_x = aabb[c, 1]
+                if aabb[c, 2] < min_y:
+                    min_y = aabb[c, 2]
+                if aabb[c, 3] > max_y:
+                    max_y = aabb[c, 3]
+                c = int(tree[c, SKIP_IDX])
+
+            aabb[p, 0] = min_x
+            aabb[p, 1] = max_x
+            aabb[p, 2] = min_y
+            aabb[p, 3] = max_y
+
+            com_x = wx / total_mass
+            com_y = wy / total_mass
+            tree[p, MASS_IDX] = total_mass
+            tree[p, COM_X_IDX] = com_x
+            tree[p, COM_Y_IDX] = com_y
+
+            if use_bmax:
+                rx = (com_x - min_x) if (com_x - min_x) > (max_x - com_x) else (max_x - com_x)
+                ry = (com_y - min_y) if (com_y - min_y) > (max_y - com_y) else (max_y - com_y)
+                tree[p, CRIT_R2_IDX] = (rx * rx + ry * ry) * inv_theta_sq
+            else:
+                dx_box = max_x - min_x
+                dy_box = max_y - min_y
+                s_box = dx_box if dx_box > dy_box else dy_box
+                tree[p, CRIT_R2_IDX] = s_box * s_box * inv_theta_sq
+            continue
+
+        node_idx = node_counter
+        node_counter += 1
+        count = end - start
+
+        # Single-body leaf
+        if count == 1:
+            px = positions[start, 0]
+            py = positions[start, 1]
+            tree[node_idx, MASS_IDX] = masses[start]
+            tree[node_idx, COM_X_IDX] = px
+            tree[node_idx, COM_Y_IDX] = py
+            tree[node_idx, CRIT_R2_IDX] = 0.0
+            tree[node_idx, SKIP_IDX] = float(node_counter)
+            aabb[node_idx, 0] = px
+            aabb[node_idx, 1] = px
+            aabb[node_idx, 2] = py
+            aabb[node_idx, 3] = py
+            continue
+
+        # Push completion marker first
+        stack_start[sp] = -1
+        stack_end[sp] = node_idx
+        stack_depth[sp] = depth
+        sp += 1
+
+        next_depth = depth + 1
+
+        # Small nodes (<= 4 bodies): emit direct leaves in reverse order
+        if count <= 4:
+            for i in range(end - 1, start - 1, -1):
+                stack_start[sp] = i
+                stack_end[sp] = i + 1
+                stack_depth[sp] = next_depth
+                sp += 1
+            continue
+
+        # Depth safeguard: fall back to balanced quartiles if SAH chain gets too deep
+        if depth >= max_sah_depth:
+            for child_i in range(3, -1, -1):
+                stack_start[sp] = start + (child_i * count) // 4
+                stack_end[sp] = start + ((child_i + 1) * count) // 4
+                stack_depth[sp] = next_depth
+                sp += 1
+            continue
+
+        # Two-stage binary 1D SAH: split [start, end) at mid, then split each half if len > 1
+        mid = _find_best_split_1d_sah(positions, start, end, suf_aabb)
+
+        # Push right half's children first (popped after left half)
+        if end - mid > 1:
+            s3 = _find_best_split_1d_sah(positions, mid, end, suf_aabb)
+            stack_start[sp] = s3
+            stack_end[sp] = end
+            stack_depth[sp] = next_depth
+            sp += 1
+
+            stack_start[sp] = mid
+            stack_end[sp] = s3
+            stack_depth[sp] = next_depth
+            sp += 1
+        else:
+            stack_start[sp] = mid
+            stack_end[sp] = end
+            stack_depth[sp] = next_depth
+            sp += 1
+
+        # Push left half's children last (popped first -> preserves Hilbert pre-order)
+        if mid - start > 1:
+            s1 = _find_best_split_1d_sah(positions, start, mid, suf_aabb)
+            stack_start[sp] = s1
+            stack_end[sp] = mid
+            stack_depth[sp] = next_depth
+            sp += 1
+
+            stack_start[sp] = start
+            stack_end[sp] = s1
+            stack_depth[sp] = next_depth
+            sp += 1
+        else:
+            stack_start[sp] = start
+            stack_end[sp] = mid
+            stack_depth[sp] = next_depth
+            sp += 1
+
+    return tree[:node_counter]

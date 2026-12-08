@@ -749,7 +749,7 @@ if __name__ == "__main__":
 ============================================================
 
 """Interleaved per-phase timing breakdown and traversal-work diagnostics:
-Morton QT vs Hilbert QT vs Morton 4-ary BVH vs Hilbert 4-ary BVH."""
+Morton QT vs Hilbert QT vs Hilbert Quartile BVH vs Hilbert 1D-SAH BVH."""
 
 import time
 import numpy as np
@@ -771,7 +771,11 @@ from nbody.forces import get_accelerations_and_pe_preorder
 from nbody.initial_conditions import generate_initial_state
 from nbody.integrators import compute_bounds, step_symplectic_euler
 from nbody.sfc import argsort_and_permute, compute_hilbert_codes, compute_morton_codes
-from nbody.trees import create_bvh_quartile_4ary, create_quadtree_sfc
+from nbody.trees import (
+    create_bvh_quartile_4ary,
+    create_bvh_sah_4ary,
+    create_quadtree_sfc,
+)
 
 # Match thesis figure typography
 plt.rcParams["mathtext.fontset"] = "cm"
@@ -784,18 +788,18 @@ TARGET_TRIAL_TIME_S = 0.2
 MIN_STEPS = 5
 MAX_STEPS = 200
 
-VARIANT_KEYS = ("morton_qt", "hilbert_qt", "morton_bvh", "hilbert_bvh")
+VARIANT_KEYS = ("morton_qt", "hilbert_qt", "hilbert_bvh_q", "hilbert_bvh_sah")
 VARIANT_LABELS = [
     "Morton\nQuadtree",
     "Hilbert\nQuadtree",
-    "Morton\n4-ary BVH",
-    "Hilbert\n4-ary BVH",
+    "Hilbert\nQuartile BVH",
+    "Hilbert\n1D-SAH BVH",
 ]
 VARIANT_SHORT = {
     "morton_qt": "Morton QT",
     "hilbert_qt": "Hilbert QT",
-    "morton_bvh": "Morton 4-ary BVH",
-    "hilbert_bvh": "Hilbert 4-ary BVH",
+    "hilbert_bvh_q": "Hilbert Quart BVH",
+    "hilbert_bvh_sah": "Hilbert SAH BVH",
 }
 PHASE_LABELS = [
     "SFC Indexing",
@@ -807,11 +811,19 @@ PHASE_LABELS = [
 PHASE_COLORS = ["#8e44ad", "#e67e22", "#2980b9", "#c0392b", "#7f8c8d"]
 
 TRIAL_ORDERS = [
-    ("morton_qt", "hilbert_qt", "morton_bvh", "hilbert_bvh"),
-    ("hilbert_qt", "morton_bvh", "hilbert_bvh", "morton_qt"),
-    ("morton_bvh", "hilbert_bvh", "morton_qt", "hilbert_qt"),
-    ("hilbert_bvh", "morton_qt", "hilbert_qt", "morton_bvh"),
+    ("morton_qt", "hilbert_qt", "hilbert_bvh_q", "hilbert_bvh_sah"),
+    ("hilbert_qt", "hilbert_bvh_q", "hilbert_bvh_sah", "morton_qt"),
+    ("hilbert_bvh_q", "hilbert_bvh_sah", "morton_qt", "hilbert_qt"),
+    ("hilbert_bvh_sah", "morton_qt", "hilbert_qt", "hilbert_bvh_q"),
 ]
+
+# Maps each variant to (SFC code function, tree builder kind)
+VARIANT_SPECS = {
+    "morton_qt": (compute_morton_codes, "qt"),
+    "hilbert_qt": (compute_hilbert_codes, "qt"),
+    "hilbert_bvh_q": (compute_hilbert_codes, "bvh_quartile"),
+    "hilbert_bvh_sah": (compute_hilbert_codes, "bvh_sah"),
+}
 
 
 @njit
@@ -845,7 +857,7 @@ def count_traversal_work(tree, positions, softening=SOFTENING):
     return total_visits, total_interactions
 
 
-def _profile_variant(base_pos, base_vel, base_masses, steps, code_fn, is_bvh):
+def _profile_variant(base_pos, base_vel, base_masses, steps, code_fn, builder_kind):
     """Profile per-step phase timings (ms): [index, sort, build, traverse, other]."""
     pos, vel, masses = base_pos.copy(), base_vel.copy(), base_masses.copy()
     t_idx = t_sort = t_build = t_trav = t_other = 0.0
@@ -858,10 +870,14 @@ def _profile_variant(base_pos, base_vel, base_masses, steps, code_fn, is_bvh):
         t2 = time.perf_counter()
         pos, vel, masses, codes, _ = argsort_and_permute(pos, vel, masses, codes)
         t3 = time.perf_counter()
-        if is_bvh:
-            tree = create_bvh_quartile_4ary(pos, masses, THETA)
-        else:
+        if builder_kind == "qt":
             tree = create_quadtree_sfc(pos, masses, codes, size, THETA)
+        elif builder_kind == "bvh_quartile":
+            tree = create_bvh_quartile_4ary(pos, masses, THETA)
+        elif builder_kind == "bvh_sah":
+            tree = create_bvh_sah_4ary(pos, masses, THETA)
+        else:
+            raise ValueError(f"Unknown builder_kind: {builder_kind!r}")
         t4 = time.perf_counter()
         accel, _ = get_accelerations_and_pe_preorder(tree, pos, masses, G, SOFTENING)
         t5 = time.perf_counter()
@@ -877,30 +893,28 @@ def _profile_variant(base_pos, base_vel, base_masses, steps, code_fn, is_bvh):
     return np.array([t_idx, t_sort, t_build, t_trav, t_other]) * (1e3 / steps)
 
 
-VARIANT_SPECS = {
-    "morton_qt": (compute_morton_codes, False),
-    "hilbert_qt": (compute_hilbert_codes, False),
-    "morton_bvh": (compute_morton_codes, True),
-    "hilbert_bvh": (compute_hilbert_codes, True),
-}
-
-
-def measure_tree_stats(base_pos, base_vel, base_masses, code_fn, is_bvh):
+def measure_tree_stats(base_pos, base_vel, base_masses, code_fn, builder_kind):
     """Untimed single-step structural and traversal-work metrics."""
     min_x, min_y, size = compute_bounds(base_pos)
     codes = code_fn(base_pos, min_x, min_y, size)
     p_s, _, m_s, c_s, _ = argsort_and_permute(base_pos, base_vel, base_masses, codes)
-    if is_bvh:
-        tree = create_bvh_quartile_4ary(p_s, m_s, THETA)
-    else:
+    if builder_kind == "qt":
         tree = create_quadtree_sfc(p_s, m_s, c_s, size, THETA)
+    elif builder_kind == "bvh_quartile":
+        tree = create_bvh_quartile_4ary(p_s, m_s, THETA)
+    elif builder_kind == "bvh_sah":
+        tree = create_bvh_sah_4ary(p_s, m_s, THETA)
+    else:
+        raise ValueError(f"Unknown builder_kind: {builder_kind!r}")
     visits, interactions = count_traversal_work(tree, p_s, SOFTENING)
     return len(tree), int(visits), int(interactions)
 
 
 def choose_dynamic_steps(base_pos, base_vel, base_masses):
-    code_fn, is_bvh = VARIANT_SPECS["morton_qt"]
-    t_pilot_ms = np.sum(_profile_variant(base_pos, base_vel, base_masses, 1, code_fn, is_bvh))
+    code_fn, builder_kind = VARIANT_SPECS["morton_qt"]
+    t_pilot_ms = np.sum(
+        _profile_variant(base_pos, base_vel, base_masses, 1, code_fn, builder_kind)
+    )
     est_steps = int(round((TARGET_TRIAL_TIME_S * 1e3) / max(t_pilot_ms, 1e-6)))
     return int(np.clip(est_steps, MIN_STEPS, MAX_STEPS))
 
@@ -909,9 +923,9 @@ if __name__ == "__main__":
     print("Warming up Numba JIT kernels...")
     w_pos, w_vel, w_masses = generate_initial_state(16)
     for key in VARIANT_KEYS:
-        code_fn, is_bvh = VARIANT_SPECS[key]
-        _profile_variant(w_pos, w_vel, w_masses, 1, code_fn, is_bvh)
-        measure_tree_stats(w_pos, w_vel, w_masses, code_fn, is_bvh)
+        code_fn, builder_kind = VARIANT_SPECS[key]
+        _profile_variant(w_pos, w_vel, w_masses, 1, code_fn, builder_kind)
+        measure_tree_stats(w_pos, w_vel, w_masses, code_fn, builder_kind)
 
     results = {}
     work_stats = {}
@@ -924,9 +938,9 @@ if __name__ == "__main__":
         trials = {k: np.empty((NUM_TRIALS, 5), dtype=np.float64) for k in VARIANT_KEYS}
         for t in range(NUM_TRIALS):
             for key in TRIAL_ORDERS[t % len(TRIAL_ORDERS)]:
-                code_fn, is_bvh = VARIANT_SPECS[key]
+                code_fn, builder_kind = VARIANT_SPECS[key]
                 trials[key][t] = _profile_variant(
-                    base_pos, base_vel, base_masses, steps, code_fn, is_bvh
+                    base_pos, base_vel, base_masses, steps, code_fn, builder_kind
                 )
 
         mat = np.vstack([np.median(trials[k], axis=0) for k in VARIANT_KEYS])
@@ -934,8 +948,8 @@ if __name__ == "__main__":
 
         stats_n = {}
         for key in VARIANT_KEYS:
-            code_fn, is_bvh = VARIANT_SPECS[key]
-            stats_n[key] = measure_tree_stats(base_pos, base_vel, base_masses, code_fn, is_bvh)
+            code_fn, builder_kind = VARIANT_SPECS[key]
+            stats_n[key] = measure_tree_stats(base_pos, base_vel, base_masses, code_fn, builder_kind)
         work_stats[n] = stats_n
 
         # Table 1: Per-phase timings
@@ -953,7 +967,7 @@ if __name__ == "__main__":
                 f"{row[3]:9.3f} | {row[4]:6.3f} | {tot:10.3f} | {trav_pct:5.1f}%"
             )
 
-        # Table 2: Traversal work diagnostics (isolates geometry vs. cache/bug)
+        # Table 2: Traversal work diagnostics
         print(
             f"\n{'Variant':<18} | {'Nodes':>8} | {'Visits/body':>11} | "
             f"{'Inter/body':>10} | {'Visit Ratio':>11} | {'ns/visit':>8}"
@@ -1011,7 +1025,7 @@ if __name__ == "__main__":
 
     fig1.legend(loc="upper center", bbox_to_anchor=(0.5, 0.99), ncol=5, fontsize=10, frameon=True)
     plt.tight_layout(rect=[0, 0, 1, 0.94])
-    fig1.savefig(FIGURES_OUT_DIR / "benchmark_phase_breakdown_bvh.pdf", bbox_inches="tight")
+    fig1.savefig(FIGURES_OUT_DIR / "benchmark_phase_breakdown_bvh_sah.pdf", bbox_inches="tight")
 
     # -----------------------------------------------------------------------
     # Figure 2: Non-Traversal Overhead Only
@@ -1053,7 +1067,7 @@ if __name__ == "__main__":
 
     fig2.legend(loc="upper center", bbox_to_anchor=(0.5, 0.99), ncol=4, fontsize=10, frameon=True)
     plt.tight_layout(rect=[0, 0, 1, 0.94])
-    fig2.savefig(FIGURES_OUT_DIR / "benchmark_overhead_breakdown_bvh.pdf", bbox_inches="tight")
+    fig2.savefig(FIGURES_OUT_DIR / "benchmark_overhead_breakdown_bvh_sah.pdf", bbox_inches="tight")
     plt.show()
 
 ============================================================
@@ -1264,7 +1278,7 @@ if __name__ == "__main__":
 
 
 ============================================================
-# FILE: benchmarks/benchmark_bvh.py.py
+# FILE: benchmarks/benchmark_bvh.py
 ============================================================
 
 """Interleaved scaling benchmark (median + IQR): SFC Quadtrees vs 4-ary Quartile BVH at fixed theta."""
@@ -1284,7 +1298,7 @@ from nbody.sfc import (
     sort_bodies_by_hilbert,
     sort_bodies_by_morton,
 )
-from nbody.trees import create_bvh_quartile_4ary, create_quadtree_sfc
+from nbody.trees import create_bvh_quartile_4ary, create_bvh_sah_4ary, create_quadtree_sfc
 
 # Match thesis figure typography
 plt.rcParams["mathtext.fontset"] = "cm"
@@ -3306,6 +3320,247 @@ def create_bvh_quartile_4ary(positions, masses, theta):
     return tree[:node_counter]
 
 
+
+# ===========================================================================
+# 5. 4-ary 1D-SAH BVH (5 columns, two-stage binary perimeter-SAH, O(N log N))
+# ===========================================================================
+
+
+@njit
+def _find_best_split_1d_sah(positions, start, end, suf_aabb):
+    """Find split index m in (start, end) minimizing n_L * P(B_L) + n_R * P(B_R)."""
+    last = end - 1
+    sx0 = positions[last, 0]
+    sx1 = sx0
+    sy0 = positions[last, 1]
+    sy1 = sy0
+    suf_aabb[last, 0] = sx0
+    suf_aabb[last, 1] = sx1
+    suf_aabb[last, 2] = sy0
+    suf_aabb[last, 3] = sy1
+
+    for i in range(last - 1, start - 1, -1):
+        x = positions[i, 0]
+        y = positions[i, 1]
+        if x < sx0:
+            sx0 = x
+        elif x > sx1:
+            sx1 = x
+        if y < sy0:
+            sy0 = y
+        elif y > sy1:
+            sy1 = y
+        suf_aabb[i, 0] = sx0
+        suf_aabb[i, 1] = sx1
+        suf_aabb[i, 2] = sy0
+        suf_aabb[i, 3] = sy1
+
+    mid_target = (start + end) >> 1
+    if (sx1 - sx0) + (sy1 - sy0) <= 0.0:
+        return mid_target
+
+    px0 = positions[start, 0]
+    px1 = px0
+    py0 = positions[start, 1]
+    py1 = py0
+
+    best_split = mid_target
+    best_cost = np.inf
+
+    for m in range(start + 1, end):
+        p_l = (px1 - px0) + (py1 - py0)
+        p_r = (suf_aabb[m, 1] - suf_aabb[m, 0]) + (suf_aabb[m, 3] - suf_aabb[m, 2])
+        cost = (m - start) * p_l + (end - m) * p_r
+
+        if cost < best_cost or (
+            cost == best_cost and abs(m - mid_target) < abs(best_split - mid_target)
+        ):
+            best_cost = cost
+            best_split = m
+
+        x = positions[m, 0]
+        y = positions[m, 1]
+        if x < px0:
+            px0 = x
+        elif x > px1:
+            px1 = x
+        if y < py0:
+            py0 = y
+        elif y > py1:
+            py1 = y
+
+    return best_split
+
+
+@njit
+def create_bvh_sah_4ary(positions, masses, theta, use_bmax=False):
+    """Build a 4-ary BVH over SFC-sorted bodies using two-stage 1D perimeter-SAH splits."""
+    num_bodies = len(positions)
+    if num_bodies == 0:
+        return np.empty((0, PREORDER_NUM_COLS), dtype=np.float64)
+
+    max_nodes = max(num_bodies * 2 + 4, 16)
+    tree = np.empty((max_nodes, PREORDER_NUM_COLS), dtype=np.float64)
+    aabb = np.empty((max_nodes, 4), dtype=np.float64)      # [min_x, max_x, min_y, max_y]
+    suf_aabb = np.empty((num_bodies, 4), dtype=np.float64)  # Reusable suffix AABB scratch
+
+    eff_theta = theta if theta > 1e-12 else 1e-12
+    inv_theta_sq = 1.0 / (eff_theta * eff_theta)
+
+    max_sah_depth = 60
+    stack_start = np.empty(512, dtype=np.int64)
+    stack_end = np.empty(512, dtype=np.int64)
+    stack_depth = np.empty(512, dtype=np.int64)
+
+    stack_start[0] = 0
+    stack_end[0] = num_bodies
+    stack_depth[0] = 0
+    sp = 1
+    node_counter = 0
+
+    while sp > 0:
+        sp -= 1
+        start = stack_start[sp]
+        end = stack_end[sp]
+        depth = stack_depth[sp]
+
+        # Completion marker: aggregate mass, CoM, tight AABB, and crit_r2 from direct children
+        if start == -1:
+            p = end
+            tree[p, SKIP_IDX] = float(node_counter)
+
+            c = p + 1
+            total_mass = 0.0
+            wx = 0.0
+            wy = 0.0
+            min_x = aabb[c, 0]
+            max_x = aabb[c, 1]
+            min_y = aabb[c, 2]
+            max_y = aabb[c, 3]
+
+            while c < node_counter:
+                cm = tree[c, MASS_IDX]
+                total_mass += cm
+                wx += tree[c, COM_X_IDX] * cm
+                wy += tree[c, COM_Y_IDX] * cm
+                if aabb[c, 0] < min_x:
+                    min_x = aabb[c, 0]
+                if aabb[c, 1] > max_x:
+                    max_x = aabb[c, 1]
+                if aabb[c, 2] < min_y:
+                    min_y = aabb[c, 2]
+                if aabb[c, 3] > max_y:
+                    max_y = aabb[c, 3]
+                c = int(tree[c, SKIP_IDX])
+
+            aabb[p, 0] = min_x
+            aabb[p, 1] = max_x
+            aabb[p, 2] = min_y
+            aabb[p, 3] = max_y
+
+            com_x = wx / total_mass
+            com_y = wy / total_mass
+            tree[p, MASS_IDX] = total_mass
+            tree[p, COM_X_IDX] = com_x
+            tree[p, COM_Y_IDX] = com_y
+
+            if use_bmax:
+                rx = (com_x - min_x) if (com_x - min_x) > (max_x - com_x) else (max_x - com_x)
+                ry = (com_y - min_y) if (com_y - min_y) > (max_y - com_y) else (max_y - com_y)
+                tree[p, CRIT_R2_IDX] = (rx * rx + ry * ry) * inv_theta_sq
+            else:
+                dx_box = max_x - min_x
+                dy_box = max_y - min_y
+                s_box = dx_box if dx_box > dy_box else dy_box
+                tree[p, CRIT_R2_IDX] = s_box * s_box * inv_theta_sq
+            continue
+
+        node_idx = node_counter
+        node_counter += 1
+        count = end - start
+
+        # Single-body leaf
+        if count == 1:
+            px = positions[start, 0]
+            py = positions[start, 1]
+            tree[node_idx, MASS_IDX] = masses[start]
+            tree[node_idx, COM_X_IDX] = px
+            tree[node_idx, COM_Y_IDX] = py
+            tree[node_idx, CRIT_R2_IDX] = 0.0
+            tree[node_idx, SKIP_IDX] = float(node_counter)
+            aabb[node_idx, 0] = px
+            aabb[node_idx, 1] = px
+            aabb[node_idx, 2] = py
+            aabb[node_idx, 3] = py
+            continue
+
+        # Push completion marker first
+        stack_start[sp] = -1
+        stack_end[sp] = node_idx
+        stack_depth[sp] = depth
+        sp += 1
+
+        next_depth = depth + 1
+
+        # Small nodes (<= 4 bodies): emit direct leaves in reverse order
+        if count <= 4:
+            for i in range(end - 1, start - 1, -1):
+                stack_start[sp] = i
+                stack_end[sp] = i + 1
+                stack_depth[sp] = next_depth
+                sp += 1
+            continue
+
+        # Depth safeguard: fall back to balanced quartiles if SAH chain gets too deep
+        if depth >= max_sah_depth:
+            for child_i in range(3, -1, -1):
+                stack_start[sp] = start + (child_i * count) // 4
+                stack_end[sp] = start + ((child_i + 1) * count) // 4
+                stack_depth[sp] = next_depth
+                sp += 1
+            continue
+
+        # Two-stage binary 1D SAH: split [start, end) at mid, then split each half if len > 1
+        mid = _find_best_split_1d_sah(positions, start, end, suf_aabb)
+
+        # Push right half's children first (popped after left half)
+        if end - mid > 1:
+            s3 = _find_best_split_1d_sah(positions, mid, end, suf_aabb)
+            stack_start[sp] = s3
+            stack_end[sp] = end
+            stack_depth[sp] = next_depth
+            sp += 1
+
+            stack_start[sp] = mid
+            stack_end[sp] = s3
+            stack_depth[sp] = next_depth
+            sp += 1
+        else:
+            stack_start[sp] = mid
+            stack_end[sp] = end
+            stack_depth[sp] = next_depth
+            sp += 1
+
+        # Push left half's children last (popped first -> preserves Hilbert pre-order)
+        if mid - start > 1:
+            s1 = _find_best_split_1d_sah(positions, start, mid, suf_aabb)
+            stack_start[sp] = s1
+            stack_end[sp] = mid
+            stack_depth[sp] = next_depth
+            sp += 1
+
+            stack_start[sp] = start
+            stack_end[sp] = s1
+            stack_depth[sp] = next_depth
+            sp += 1
+        else:
+            stack_start[sp] = start
+            stack_end[sp] = mid
+            stack_depth[sp] = next_depth
+            sp += 1
+
+    return tree[:node_counter]
+
 ============================================================
 # FILE: plotting/Barnes Hut tree visual.py
 ============================================================
@@ -3844,14 +4099,67 @@ class Particle:
         self.pid = pid
 
 
-# 2. 4-ary Quartile BVH Data Structure (matches nbody.trees.create_bvh_quartile_4ary)
+# 2. 1D Perimeter-SAH Split Helper (mirrors nbody.trees._find_best_split_1d_sah)
+def _find_best_split_1d_sah_py(particles):
+    n = len(particles)
+    suf = [None] * n
+    sx0 = sx1 = particles[-1].x
+    sy0 = sy1 = particles[-1].y
+    suf[-1] = (sx0, sx1, sy0, sy1)
+
+    for i in range(n - 2, -1, -1):
+        p = particles[i]
+        if p.x < sx0:
+            sx0 = p.x
+        elif p.x > sx1:
+            sx1 = p.x
+        if p.y < sy0:
+            sy0 = p.y
+        elif p.y > sy1:
+            sy1 = p.y
+        suf[i] = (sx0, sx1, sy0, sy1)
+
+    mid_target = n // 2
+    if (sx1 - sx0) + (sy1 - sy0) <= 0.0:
+        return mid_target
+
+    px0 = px1 = particles[0].x
+    py0 = py1 = particles[0].y
+    best_split = mid_target
+    best_cost = float("inf")
+
+    for m in range(1, n):
+        p_l = (px1 - px0) + (py1 - py0)
+        rx0, rx1, ry0, ry1 = suf[m]
+        p_r = (rx1 - rx0) + (ry1 - ry0)
+        cost = m * p_l + (n - m) * p_r
+
+        if cost < best_cost or (
+            cost == best_cost and abs(m - mid_target) < abs(best_split - mid_target)
+        ):
+            best_cost = cost
+            best_split = m
+
+        p = particles[m]
+        if p.x < px0:
+            px0 = p.x
+        elif p.x > px1:
+            px1 = p.x
+        if p.y < py0:
+            py0 = p.y
+        elif p.y > py1:
+            py1 = p.y
+
+    return best_split
+
+
+# 3. 4-ary BVH Data Structure (supports mode="quartile" and mode="sah")
 class BVHNode:
     def __init__(self, particles, depth=0):
         self.particles = particles
         self.depth = depth
         self.children = []
 
-        # Aggregate mass, CoM, and tight AABB
         self.total_mass = sum(p.mass for p in particles)
         self.com_x = sum(p.x * p.mass for p in particles) / self.total_mass
         self.com_y = sum(p.y * p.mass for p in particles) / self.total_mass
@@ -3862,26 +4170,46 @@ class BVHNode:
         self.y_max = max(p.y for p in particles)
         self.s_box = max(self.x_max - self.x_min, self.y_max - self.y_min)
 
-        # Plotting coordinates for tree graph
         self.plot_x = 0.0
         self.plot_y = 0.0
 
-    def subdivide(self):
+    def subdivide(self, mode="quartile"):
         count = len(self.particles)
         if count <= 1:
             return
 
-        # Exact quartile slicing rule from create_bvh_quartile_4ary
-        k = 4 if count >= 4 else count
-        for child_i in range(k):
-            c_start = (child_i * count) // k
-            c_end = ((child_i + 1) * count) // k
+        if mode == "quartile":
+            k = 4 if count >= 4 else count
+            ranges = [
+                ((child_i * count) // k, ((child_i + 1) * count) // k)
+                for child_i in range(k)
+            ]
+        elif mode == "sah":
+            if count <= 4:
+                ranges = [(i, i + 1) for i in range(count)]
+            else:
+                mid = _find_best_split_1d_sah_py(self.particles)
+                ranges = []
+                if mid > 1:
+                    s1 = _find_best_split_1d_sah_py(self.particles[:mid])
+                    ranges.extend([(0, s1), (s1, mid)])
+                else:
+                    ranges.append((0, mid))
+                if count - mid > 1:
+                    s3 = mid + _find_best_split_1d_sah_py(self.particles[mid:])
+                    ranges.extend([(mid, s3), (s3, count)])
+                else:
+                    ranges.append((mid, count))
+        else:
+            raise ValueError(f"Unknown BVH mode: {mode!r}")
+
+        for c_start, c_end in ranges:
             child = BVHNode(self.particles[c_start:c_end], depth=self.depth + 1)
-            child.subdivide()
+            child.subdivide(mode=mode)
             self.children.append(child)
 
 
-# 3. Space-Filling Curve Keys (Visual Conventions from Barnes Hut tree visual.py)
+# 4. Space-Filling Curve Keys (Visual Conventions from Barnes Hut tree visual.py)
 def morton_key_nw(x, y, bits=16):
     """Morton Z-order key on [0, 1)^2 starting in NW: NW (0) -> NE (1) -> SW (2) -> SE (3)."""
     n = 1 << bits
@@ -3916,9 +4244,9 @@ def hilbert_key_sw(x, y, bits=16):
     return h
 
 
-def build_bvh(particles):
+def build_bvh(particles, mode="quartile"):
     root = BVHNode(particles, depth=0)
-    root.subdivide()
+    root.subdivide(mode=mode)
     return root
 
 
@@ -3942,7 +4270,7 @@ def tree_summary(root):
     return nodes[0], leaves[0], max_d[0]
 
 
-# 4. Plotting Helpers
+# 5. Plotting Helpers
 DEPTH_COLORS = {
     0: "#555555",  # Root AABB (dashed)
     1: "#7e22ce",  # Depth 1 (purple)
@@ -4051,7 +4379,6 @@ def save_bvh_subdivision_figure(
     ax.set_xlabel("$x$", fontsize=14)
     ax.set_ylabel("$y$", fontsize=14)
 
-    # Optional faint SFC path connecting consecutive sorted bodies (1 -> 2 -> ... -> N)
     if show_sfc_path:
         ax.plot(
             [p.x for p in particles],
@@ -4105,14 +4432,14 @@ def save_bvh_subdivision_figure(
 
     if show_depth_legend:
         _, _, max_d = tree_summary(root)
-        # Internal nodes exist up to depth max_d - 1
         handles = [
             Line2D([0], [0], color=DEPTH_COLORS[0], lw=1.0, ls="--", label="Depth 0 (Root)"),
         ]
-        for d in range(1, max_d):
+        for d in range(1, min(max_d, 5)):
             c = DEPTH_COLORS.get(d, DEPTH_COLORS[4])
             lw = max(0.7, (1.75 - 0.35 * (d - 1)) * lw_scale)
-            handles.append(Line2D([0], [0], color=c, lw=lw, ls="-", label=f"Depth {d}"))
+            lbl = f"Depth {d}+" if d == 4 and max_d > 5 else f"Depth {d}"
+            handles.append(Line2D([0], [0], color=c, lw=lw, ls="-", label=lbl))
         ax.legend(
             handles=handles,
             loc="lower right",
@@ -4125,7 +4452,7 @@ def save_bvh_subdivision_figure(
     return fig
 
 
-def save_bvh_tree_figure(root, filename):
+def save_bvh_tree_figure(root, filename, edge_prefix="Q"):
     leaf_counter = [0]
     max_tree_depth = [0]
 
@@ -4144,7 +4471,8 @@ def save_bvh_tree_figure(root, filename):
     assign_positions(root)
 
     total_leaves = leaf_counter[0]
-    fig, ax = plt.subplots(figsize=(10.5, 4.4))
+    fig_h = max(4.4, 1.45 * max_tree_depth[0] + 1.5)
+    fig, ax = plt.subplots(figsize=(10.5, fig_h))
     ax.set_xlim(-0.7, total_leaves - 0.3)
     ax.set_ylim(-max_tree_depth[0] * 1.15 - 0.45, 0.45)
     ax.axis("off")
@@ -4202,11 +4530,11 @@ def save_bvh_tree_figure(root, filename):
 
             mid_x = 0.38 * x0 + 0.62 * x1
             mid_y = 0.38 * y0 + 0.62 * y1
-            edge_label = f"$Q_{i + 1}$" if len(node.children) == 4 else f"$C_{i + 1}$"
+            prefix = edge_prefix if len(node.children) == 4 else "C"
             ax.text(
                 mid_x,
                 mid_y,
-                edge_label,
+                f"${prefix}_{i + 1}$",
                 fontsize=font_sz * 0.85,
                 ha="center",
                 va="center",
@@ -4220,7 +4548,7 @@ def save_bvh_tree_figure(root, filename):
     return fig
 
 
-# 5. Scene 1: 9 Bodies (identical coordinates to Barnes Hut tree visual.py)
+# 6. Scene 1: 9 Bodies (identical coordinates to Barnes Hut tree visual.py)
 coords_and_masses_random = [
     (0.72, 0.25, 1.3),  # SE
     (0.35, 0.82, 0.8),  # NW
@@ -4233,36 +4561,37 @@ coords_and_masses_random = [
     (0.12, 0.14, 0.9),  # SW
 ]
 
-# A. Hilbert-Sorted 4-ary BVH (SW-start)
 coords_hilbert_9 = sorted(coords_and_masses_random, key=lambda c: hilbert_key_sw(c[0], c[1]))
 particles_hilbert_9 = [Particle(x, y, m, i + 1) for i, (x, y, m) in enumerate(coords_hilbert_9)]
-root_hilbert_9 = build_bvh(particles_hilbert_9)
-save_bvh_subdivision_figure(
-    root_hilbert_9,
-    particles_hilbert_9,
-    "bvh_subdivision_hilbert.pdf",
-    numbered=True,
-    show_sfc_path=True,
-    shade_depth1=True,
-)
-save_bvh_tree_figure(root_hilbert_9, "bvh_tree_hilbert.pdf")
 
-# B. Morton-Sorted 4-ary BVH (NW-start)
 coords_morton_9 = sorted(coords_and_masses_random, key=lambda c: morton_key_nw(c[0], c[1]))
 particles_morton_9 = [Particle(x, y, m, i + 1) for i, (x, y, m) in enumerate(coords_morton_9)]
-root_morton_9 = build_bvh(particles_morton_9)
+
+# A. Quartile BVH (9 bodies)
+root_hilbert_q9 = build_bvh(particles_hilbert_9, mode="quartile")
 save_bvh_subdivision_figure(
-    root_morton_9,
-    particles_morton_9,
-    "bvh_subdivision_morton.pdf",
-    numbered=True,
-    show_sfc_path=True,
-    shade_depth1=True,
+    root_hilbert_q9, particles_hilbert_9, "bvh_subdivision_hilbert.pdf",
+    numbered=True, show_sfc_path=True, shade_depth1=True,
 )
-save_bvh_tree_figure(root_morton_9, "bvh_tree_morton.pdf")
+save_bvh_tree_figure(root_hilbert_q9, "bvh_tree_hilbert.pdf", edge_prefix="Q")
+
+root_morton_q9 = build_bvh(particles_morton_9, mode="quartile")
+save_bvh_subdivision_figure(
+    root_morton_q9, particles_morton_9, "bvh_subdivision_morton.pdf",
+    numbered=True, show_sfc_path=True, shade_depth1=True,
+)
+save_bvh_tree_figure(root_morton_q9, "bvh_tree_morton.pdf", edge_prefix="Q")
+
+# B. 1D-SAH BVH (9 bodies, Hilbert-sorted)
+root_hilbert_sah9 = build_bvh(particles_hilbert_9, mode="sah")
+save_bvh_subdivision_figure(
+    root_hilbert_sah9, particles_hilbert_9, "bvh_sah_subdivision_hilbert.pdf",
+    numbered=True, show_sfc_path=True, shade_depth1=True,
+)
+save_bvh_tree_figure(root_hilbert_sah9, "bvh_sah_tree_hilbert.pdf", edge_prefix="C")
 
 
-# 6. Scene 2: 100 Bodies (identical seed and distribution to Barnes Hut tree visual.py)
+# 7. Scene 2: 100 Bodies (identical seed and distribution to Barnes Hut tree visual.py)
 rng = np.random.default_rng(42)
 cluster_1 = rng.normal(loc=[0.32, 0.35], scale=0.10, size=(55, 2))
 cluster_2 = rng.normal(loc=[0.74, 0.72], scale=0.07, size=(25, 2))
@@ -4271,34 +4600,13 @@ pts_100 = np.clip(np.vstack([cluster_1, cluster_2, background]), 0.02, 0.98)
 masses_100 = rng.uniform(0.5, 1.5, size=100)
 raw_100 = [(float(x), float(y), float(m)) for (x, y), m in zip(pts_100, masses_100)]
 
-# A. 100-Body Hilbert BVH
 sorted_h_100 = sorted(raw_100, key=lambda c: hilbert_key_sw(c[0], c[1]))
 particles_h_100 = [Particle(x, y, m) for x, y, m in sorted_h_100]
-root_h_100 = build_bvh(particles_h_100)
-save_bvh_subdivision_figure(
-    root_h_100,
-    particles_h_100,
-    "bvh_subdivision_100_hilbert.pdf",
-    numbered=False,
-    show_sfc_path=False,
-    shade_depth1=False,
-    show_depth_legend=True,
-    lw_scale=0.85,
-    com_size=4.5,
-    com_lw=0.9,
-    com_alpha=0.75,
-    mass_scale=22,
-    edge_lw=0.6,
-)
 
-# B. 100-Body Morton BVH
 sorted_m_100 = sorted(raw_100, key=lambda c: morton_key_nw(c[0], c[1]))
 particles_m_100 = [Particle(x, y, m) for x, y, m in sorted_m_100]
-root_m_100 = build_bvh(particles_m_100)
-save_bvh_subdivision_figure(
-    root_m_100,
-    particles_m_100,
-    "bvh_subdivision_100_morton.pdf",
+
+sub100_kwargs = dict(
     numbered=False,
     show_sfc_path=False,
     shade_depth1=False,
@@ -4311,15 +4619,26 @@ save_bvh_subdivision_figure(
     edge_lw=0.6,
 )
 
-n9, l9, d9 = tree_summary(root_hilbert_9)
-n100, l100, d100 = tree_summary(root_h_100)
-print(f"9-body 4-ary BVH:   {n9} total nodes ({l9} leaves, 0 empty), max depth = {d9}")
-print(f"100-body 4-ary BVH: {n100} total nodes ({l100} leaves, 0 empty), max depth = {d100}")
-print(
-    "Saved: bvh_subdivision_hilbert.pdf, bvh_tree_hilbert.pdf, "
-    "bvh_subdivision_morton.pdf, bvh_tree_morton.pdf, "
-    "bvh_subdivision_100_hilbert.pdf, and bvh_subdivision_100_morton.pdf"
-)
+# A. Quartile BVH (100 bodies)
+root_h_q100 = build_bvh(particles_h_100, mode="quartile")
+save_bvh_subdivision_figure(root_h_q100, particles_h_100, "bvh_subdivision_100_hilbert.pdf", **sub100_kwargs)
+
+root_m_q100 = build_bvh(particles_m_100, mode="quartile")
+save_bvh_subdivision_figure(root_m_q100, particles_m_100, "bvh_subdivision_100_morton.pdf", **sub100_kwargs)
+
+# B. 1D-SAH BVH (100 bodies, Hilbert-sorted)
+root_h_sah100 = build_bvh(particles_h_100, mode="sah")
+save_bvh_subdivision_figure(root_h_sah100, particles_h_100, "bvh_sah_subdivision_100_hilbert.pdf", **sub100_kwargs)
+
+for label, r in [
+    ("9-body Quartile (Hilbert)", root_hilbert_q9),
+    ("9-body 1D-SAH   (Hilbert)", root_hilbert_sah9),
+    ("100-body Quartile (Hilbert)", root_h_q100),
+    ("100-body 1D-SAH   (Hilbert)", root_h_sah100),
+]:
+    n_tot, n_leaf, max_d = tree_summary(r)
+    print(f"{label:<28}: {n_tot:3d} nodes ({n_leaf:3d} leaves), max depth = {max_d}")
+
 plt.show()
 
 ============================================================
@@ -4814,6 +5133,7 @@ from nbody.trees import (
     create_quadtree_sfc,
     create_quadtree_sfc_with_ranges,
     refit_quadtree,
+    create_bvh_sah_4ary
 )
 
 
@@ -4894,6 +5214,14 @@ def test_theta_zero_matches_brute_force():
     a[order] = a_s
     assert np.max(np.linalg.norm(a - a_bf, axis=1) / a_norm) < 1e-13
     assert abs(pe - pe_bf) / abs(pe_bf) < 1e-13
+    t_sah = create_bvh_sah_4ary(p_s, m_s, 0.0)
+    a_s, pe = get_accelerations_and_pe_preorder(t_sah, p_s, m_s, G, SOFTENING)
+    a = np.empty_like(a_s)
+    a[order] = a_s
+    assert np.max(np.linalg.norm(a - a_bf, axis=1) / a_norm) < 1e-13
+    assert abs(pe - pe_bf) / abs(pe_bf) < 1e-13
+    
+    
 
 
 def test_refit_matches_fresh_tree_on_static_positions():
