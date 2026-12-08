@@ -74,6 +74,47 @@ def _xy_to_hilbert_31(ix, iy):
 
 
 @njit
+def _xy_to_closed_hilbert_31(ix, iy):
+    """Map 31-bit grid coordinates (ix, iy) to a 62-bit center-endpoint closed Hilbert key.
+
+    Depth 0 rotates the SW and SE sub-curves by 180 degrees while leaving NW and NE
+    unchanged, producing a closed Hamiltonian cycle whose endpoints meet at the
+    domain center: (2^30 - 1, 2^30 - 1) <-> (2^30, 2^30 - 1). Depths 1..30 use
+    standard SW-start Hilbert recursion, preserving unit-step continuity and the
+    2-bit-per-depth quadtree contiguous slice property.
+    """
+    x = np.uint64(ix)
+    y = np.uint64(iy)
+    max_int = np.uint64(0x7FFFFFFF)  # 2^31 - 1
+
+    # Depth 0 (k = 30): 180-degree rotation in SW/SE, identity in NW/NE
+    rx = (x >> np.uint64(30)) & np.uint64(1)
+    ry = (y >> np.uint64(30)) & np.uint64(1)
+    h = (np.uint64(3) * rx) ^ ry
+    if ry == np.uint64(0):
+        x ^= max_int
+        y ^= max_int
+
+    # Depths 1..30 (k = 29..0): standard Hilbert recursion inside each quadrant
+    for k in range(29, -1, -1):
+        shift = np.uint64(k)
+        rx = (x >> shift) & np.uint64(1)
+        ry = (y >> shift) & np.uint64(1)
+        quad = (np.uint64(3) * rx) ^ ry
+        h = (h << np.uint64(2)) | quad
+
+        if ry == np.uint64(0):
+            if rx == np.uint64(1):
+                x ^= max_int
+                y ^= max_int
+            tmp = x
+            x = y
+            y = tmp
+
+    return h
+
+
+@njit
 def compute_hilbert_codes(positions, min_x, min_y, size):
     """Compute 62-bit SW-start Hilbert keys on a 2^31 x 2^31 integer grid."""
     num_bodies = len(positions)
@@ -97,6 +138,71 @@ def compute_hilbert_codes(positions, min_x, min_y, size):
     return codes
 
 
+@njit
+def _xy_to_closed_hilbert_31(ix, iy):
+    """Map 31-bit grid coordinates (ix, iy) to a 62-bit center-endpoint closed Hilbert key.
+
+    Depth 0 rotates the SW and SE sub-curves by 180 degrees while leaving NW and NE
+    unchanged, producing a closed Hamiltonian cycle whose endpoints meet at the
+    domain center: (2^30 - 1, 2^30 - 1) <-> (2^30, 2^30 - 1). Depths 1..30 use
+    standard SW-start Hilbert recursion, preserving unit-step continuity and the
+    2-bit-per-depth quadtree contiguous slice property.
+    """
+    x = np.uint64(ix)
+    y = np.uint64(iy)
+    max_int = np.uint64(0x7FFFFFFF)  # 2^31 - 1
+
+    # Depth 0 (k = 30): 180-degree rotation in SW/SE, identity in NW/NE
+    rx = (x >> np.uint64(30)) & np.uint64(1)
+    ry = (y >> np.uint64(30)) & np.uint64(1)
+    h = (np.uint64(3) * rx) ^ ry
+    if ry == np.uint64(0):
+        x ^= max_int
+        y ^= max_int
+
+    # Depths 1..30 (k = 29..0): standard Hilbert recursion inside each quadrant
+    for k in range(29, -1, -1):
+        shift = np.uint64(k)
+        rx = (x >> shift) & np.uint64(1)
+        ry = (y >> shift) & np.uint64(1)
+        quad = (np.uint64(3) * rx) ^ ry
+        h = (h << np.uint64(2)) | quad
+
+        if ry == np.uint64(0):
+            if rx == np.uint64(1):
+                x ^= max_int
+                y ^= max_int
+            tmp = x
+            x = y
+            y = tmp
+
+    return h
+
+
+@njit
+def compute_closed_hilbert_codes(positions, min_x, min_y, size):
+    """Compute 62-bit center-endpoint closed Hilbert keys on a 2^31 x 2^31 grid."""
+    num_bodies = len(positions)
+    codes = np.empty(num_bodies, dtype=np.uint64)
+    scale = 2147483648.0 / size  # 2^31 / size
+    max_int = np.int64(2147483647)
+
+    for i in range(num_bodies):
+        ix = np.int64((positions[i, 0] - min_x) * scale)
+        iy = np.int64((positions[i, 1] - min_y) * scale)
+        if ix < 0:
+            ix = 0
+        elif ix > max_int:
+            ix = max_int
+        if iy < 0:
+            iy = 0
+        elif iy > max_int:
+            iy = max_int
+        codes[i] = _xy_to_closed_hilbert_31(ix, iy)
+
+    return codes
+
+    
 @njit
 def permute_bodies(positions, velocities, masses, codes, order):
     """Permute particle state arrays and SFC keys according to ``order``."""
@@ -143,6 +249,17 @@ def sort_bodies_by_morton(positions, velocities, masses, min_x, min_y, size):
 def sort_bodies_by_hilbert(positions, velocities, masses, min_x, min_y, size):
     """Compute Hilbert codes and physically reorder body arrays in Hilbert order."""
     codes = compute_hilbert_codes(positions, min_x, min_y, size)
+    order = np.argsort(codes)
+    new_pos, new_vel, new_masses, new_codes = permute_bodies(
+        positions, velocities, masses, codes, order
+    )
+    return new_pos, new_vel, new_masses, new_codes
+
+
+@njit
+def sort_bodies_by_closed_hilbert(positions, velocities, masses, min_x, min_y, size):
+    """Compute closed Hilbert codes and physically reorder body arrays."""
+    codes = compute_closed_hilbert_codes(positions, min_x, min_y, size)
     order = np.argsort(codes)
     new_pos, new_vel, new_masses, new_codes = permute_bodies(
         positions, velocities, masses, codes, order

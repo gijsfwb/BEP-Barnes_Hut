@@ -4,7 +4,7 @@ save_data_on_exit = True
 save_history = True
 save_non_project_files = False
 project_type = 'empty-project-type'
-recent_files = ['benchmarks\\benchmark_bvh.py', 'benchmarks\\benchmark_breakdown_bvh.py', 'plotting\\bvh_tree_visual.py', 'nbody\\trees.py', 'tests\\test_equivalence.py']
+recent_files = ['benchmarks\\benchmark_breakdown_bvh.py', 'plotting\\bvh_tree_visual.py', 'nbody\\trees.py', 'tests\\test_equivalence.py', 'codebase.txt', 'benchmarks\\benchmark_accuracy_suite.py', 'nbody\\sfc.py']
 
 [main]
 version = 0.2.0

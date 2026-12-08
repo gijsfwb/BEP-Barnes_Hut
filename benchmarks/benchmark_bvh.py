@@ -15,7 +15,7 @@ from nbody.sfc import (
     sort_bodies_by_hilbert,
     sort_bodies_by_morton,
 )
-from nbody.trees import create_bvh_quartile_4ary, create_bvh_sah_4ary, create_quadtree_sfc
+from nbody.trees import create_bvh_quartile_4ary, create_quadtree_sfc
 
 # Match thesis figure typography
 plt.rcParams["mathtext.fontset"] = "cm"

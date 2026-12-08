@@ -486,6 +486,555 @@ if __name__ == "__main__":
 
 
 ============================================================
+# FILE: benchmarks/benchmark_accuracy_suite.py
+============================================================
+
+"""
+Unified physical-accuracy benchmark suite for N-body tree implementations.
+
+Sub-benchmarks (selectable via CLI flags):
+  --force   : Instantaneous force & PE error vs. theta (N = 2000, exact O(N^2) ref)
+  --pareto  : Accuracy (RMS & 99th-pct) vs. runtime Pareto frontier (large N, subsampled exact ref)
+  --energy  : 2D (theta, dt) RMS exact energy drift & momentum drift comparison
+  --all     : Run all three suites (default)
+"""
+
+import argparse
+import itertools
+import time
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib import cm
+from numba import njit
+
+from nbody.constants import BLACK_HOLE_MASS, G, SOFTENING, FIGURES_OUT_DIR
+from nbody.forces import (
+    get_accelerations_and_pe_bf,
+    get_accelerations_and_pe_bh2,
+    get_accelerations_and_pe_preorder,
+)
+from nbody.initial_conditions import generate_initial_state
+from nbody.integrators import compute_bounds, step_symplectic_euler
+from nbody.sfc import argsort_and_permute, compute_hilbert_codes, compute_morton_codes
+from nbody.trees import (
+    create_bvh_quartile_4ary,
+    create_bvh_sah_4ary,
+    create_quadtree_bh2,
+    create_quadtree_sfc,
+)
+
+plt.rcParams["mathtext.fontset"] = "cm"
+plt.rcParams["font.family"] = "serif"
+FIGURES_OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# =============================================================================
+# Solver Registry
+# =============================================================================
+# Adding a new tree or MAC only requires adding an entry here and one branch
+# in `_build_and_eval`.
+SOLVERS = {
+    "bh2": {
+        "label": "Original QT (BH2)",
+        "sfc": "none",
+        "builder": "bh2",
+        "color": "0.35",
+        "marker": "x",
+        "ls": "--",
+        "in_force": False,   # Verified equivalent to morton_qt at startup
+        "in_pareto": True,
+        "in_energy": False,  # Identical trajectory to morton_qt
+    },
+    "morton_qt": {
+        "label": "Morton Quadtree",
+        "sfc": "morton",
+        "builder": "qt",
+        "color": "C0",
+        "marker": "o",
+        "ls": "-",
+        "in_force": True,
+        "in_pareto": True,
+        "in_energy": True,
+    },
+    "hilbert_qt": {
+        "label": "Hilbert Quadtree",
+        "sfc": "hilbert",
+        "builder": "qt",
+        "color": "C1",
+        "marker": "s",
+        "ls": "-",
+        "in_force": False,   # Identical spatial partition to morton_qt
+        "in_pareto": True,
+        "in_energy": False,
+    },
+    "morton_bvh_q": {
+        "label": "Morton 4-ary Quartile BVH",
+        "sfc": "morton",
+        "builder": "bvh_quartile",
+        "color": "crimson",
+        "marker": "^",
+        "ls": "--",
+        "in_force": True,
+        "in_pareto": True,
+        "in_energy": False,
+    },
+    "hilbert_bvh_q": {
+        "label": "Hilbert 4-ary Quartile BVH",
+        "sfc": "hilbert",
+        "builder": "bvh_quartile",
+        "color": "seagreen",
+        "marker": "v",
+        "ls": "-",
+        "in_force": True,
+        "in_pareto": True,
+        "in_energy": True,
+    },
+    "hilbert_bvh_sah": {
+        "label": "Hilbert 4-ary 1D-SAH BVH",
+        "sfc": "hilbert",
+        "builder": "bvh_sah",
+        "color": "rebeccapurple",
+        "marker": "D",
+        "ls": "-",
+        "in_force": True,
+        "in_pareto": True,
+        "in_energy": True,
+    },
+}
+
+
+# =============================================================================
+# Initial Distributions & Exact Reference Kernels
+# =============================================================================
+def generate_state(num_bodies, distribution="bh_disk", seed=42):
+    """
+    Generates test distributions:
+      - 'bh_disk'    : Standard thesis setup (central M=5000 BH + orbiting stars)
+      - 'two_cluster': Equal-mass twin Gaussian clusters (no dominant central mass)
+    """
+    if distribution == "bh_disk":
+        return generate_initial_state(
+            num_bodies, black_hole_mass=BLACK_HOLE_MASS, g_const=G, seed=seed
+        )
+    if distribution == "two_cluster":
+        rng = np.random.default_rng(seed)
+        n1 = num_bodies // 2
+        n2 = num_bodies - n1
+        pos = np.empty((num_bodies, 2), dtype=np.float64)
+        pos[:n1] = rng.normal(loc=[30.0, 30.0], scale=6.0, size=(n1, 2))
+        pos[n1:] = rng.normal(loc=[70.0, 70.0], scale=6.0, size=(n2, 2))
+        vel = rng.normal(loc=0.0, scale=1.0, size=(num_bodies, 2))
+        masses = rng.uniform(0.5, 1.5, size=num_bodies)
+        vel -= np.sum(masses[:, None] * vel, axis=0) / np.sum(masses)
+        return pos, vel, masses
+    raise ValueError(f"Unknown distribution: {distribution!r}")
+
+
+@njit
+def get_accelerations_bf_subset(positions, masses, sample_indices, g_const, softening):
+    """Exact softened O(M * N) accelerations for M target bodies against all N sources."""
+    n = positions.shape[0]
+    m = sample_indices.shape[0]
+    soft_sq = softening * softening
+    acc = np.zeros((m, 2), dtype=np.float64)
+    for k in range(m):
+        i = sample_indices[k]
+        xi = positions[i, 0]
+        yi = positions[i, 1]
+        ax = 0.0
+        ay = 0.0
+        for j in range(n):
+            if i == j:
+                continue
+            dx = positions[j, 0] - xi
+            dy = positions[j, 1] - yi
+            dist_sq = dx * dx + dy * dy + soft_sq
+            inv_d3 = g_const * masses[j] / (dist_sq * np.sqrt(dist_sq))
+            ax += dx * inv_d3
+            ay += dy * inv_d3
+        acc[k, 0] = ax
+        acc[k, 1] = ay
+    return acc
+
+
+def compute_exact_energy(pos, vel, masses):
+    """Exact total mechanical energy E = K + U_exact (independent of tree/theta)."""
+    ke = 0.5 * np.sum(masses * np.sum(vel * vel, axis=1))
+    _, pe = get_accelerations_and_pe_bf(pos, masses, G, SOFTENING)
+    return ke + pe
+
+
+# =============================================================================
+# Unified Solver Evaluation & Timing Adapter
+# =============================================================================
+def _build_and_eval(pos, vel, masses, theta, spec, return_orig_order=True):
+    """
+    Executes one force evaluation (bounds + SFC sort + tree build + traversal).
+    Returns (acc_orig_or_sorted, pe, t_total_s, t_trav_s).
+    """
+    t0 = time.perf_counter()
+    min_x, min_y, size = compute_bounds(pos)
+
+    if spec["builder"] == "bh2":
+        tree = create_quadtree_bh2(pos, masses, min_x, min_y, size)
+        t_tr0 = time.perf_counter()
+        acc, pe = get_accelerations_and_pe_bh2(tree, pos, masses, size, theta, G, SOFTENING)
+        t_tr1 = time.perf_counter()
+        return acc, pe, (t_tr1 - t0), (t_tr1 - t_tr0)
+
+    if spec["sfc"] == "morton":
+        codes = compute_morton_codes(pos, min_x, min_y, size)
+    elif spec["sfc"] == "hilbert":
+        codes = compute_hilbert_codes(pos, min_x, min_y, size)
+    else:
+        raise ValueError(f"Unknown SFC: {spec['sfc']!r}")
+
+    p_s, _, m_s, c_s, order = argsort_and_permute(pos, vel, masses, codes)
+
+    b = spec["builder"]
+    if b == "qt":
+        tree = create_quadtree_sfc(p_s, m_s, c_s, size, theta)
+    elif b == "bvh_quartile":
+        tree = create_bvh_quartile_4ary(p_s, m_s, theta)
+    elif b == "bvh_sah":
+        tree = create_bvh_sah_4ary(p_s, m_s, theta)
+    else:
+        raise ValueError(f"Unknown builder: {b!r}")
+
+    t_tr0 = time.perf_counter()
+    acc_s, pe = get_accelerations_and_pe_preorder(tree, p_s, m_s, G, SOFTENING)
+    t_tr1 = time.perf_counter()
+    t_total = t_tr1 - t0
+    t_trav = t_tr1 - t_tr0
+
+    if not return_orig_order:
+        return acc_s, pe, t_total, t_trav
+
+    # Inverse-permute outside the timed window for exact body-by-body comparison
+    acc_orig = np.empty_like(acc_s)
+    acc_orig[order] = acc_s
+    return acc_orig, pe, t_total, t_trav
+
+
+def warmup_and_verify():
+    """Compiles all Numba kernels and checks BF subset + quadtree equivalence."""
+    pos, vel, masses = generate_state(128, "bh_disk")
+    idx_all = np.arange(len(masses), dtype=np.int64)
+    a_bf, _ = get_accelerations_and_pe_bf(pos, masses, G, SOFTENING)
+    a_sub = get_accelerations_bf_subset(pos, masses, idx_all, G, SOFTENING)
+    sub_err = np.max(np.linalg.norm(a_sub - a_bf, axis=1) / np.linalg.norm(a_bf, axis=1))
+    assert sub_err < 1e-13, f"Subset BF kernel mismatch: {sub_err:.3e}"
+
+    accs = {}
+    for key, spec in SOLVERS.items():
+        accs[key], _, _, _ = _build_and_eval(pos, vel, masses, 0.5, spec)
+
+    norm_bh2 = np.linalg.norm(accs["bh2"], axis=1)
+    d_morton = np.max(np.linalg.norm(accs["morton_qt"] - accs["bh2"], axis=1) / norm_bh2)
+    d_hilbert = np.max(np.linalg.norm(accs["hilbert_qt"] - accs["bh2"], axis=1) / norm_bh2)
+    print(f"Warmup OK | BF-subset err={sub_err:.2e} | "
+          f"QT equivalence vs BH2: Morton={d_morton:.2e}, Hilbert={d_hilbert:.2e}")
+
+
+# =============================================================================
+# Suite 1: Static Force Error vs. Theta
+# =============================================================================
+def run_force_error_suite(num_bodies=2000, distribution="bh_disk"):
+    print(f"\n[Suite 1] Static Force Error vs. theta (N={num_bodies}, dist={distribution})")
+    theta_vals = np.linspace(0.05, 1.25, 45)
+    pos, vel, masses = generate_state(num_bodies, distribution)
+
+    a_exact, pe_exact = get_accelerations_and_pe_bf(pos, masses, G, SOFTENING)
+    a_exact_norm = np.linalg.norm(a_exact, axis=1)
+
+    keys = [k for k, v in SOLVERS.items() if v["in_force"]]
+    results = {
+        k: {m: np.empty(len(theta_vals)) for m in ("rms", "p99", "max", "pe")}
+        for k in keys
+    }
+
+    for i, th in enumerate(theta_vals):
+        for k in keys:
+            a_app, pe_app, _, _ = _build_and_eval(pos, vel, masses, float(th), SOLVERS[k])
+            rel = np.linalg.norm(a_app - a_exact, axis=1) / a_exact_norm
+            results[k]["rms"][i] = np.sqrt(np.mean(rel * rel))
+            results[k]["p99"][i] = np.percentile(rel, 99)
+            results[k]["max"][i] = np.max(rel)
+            results[k]["pe"][i] = abs(pe_app - pe_exact) / abs(pe_exact)
+
+    # Save raw data
+    save_dict = {"theta": theta_vals}
+    for k in keys:
+        for m, arr in results[k].items():
+            save_dict[f"{k}_{m}"] = arr
+    np.savez(FIGURES_OUT_DIR / f"accuracy_force_{distribution}.npz", **save_dict)
+
+    # Plot: RMS force error (left) and 99th-percentile outlier error (right)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.2), sharex=True)
+    for k in keys:
+        s = SOLVERS[k]
+        ax1.semilogy(theta_vals, results[k]["rms"], color=s["color"], ls=s["ls"],
+                     lw=1.8, label=s["label"])
+        ax2.semilogy(theta_vals, results[k]["p99"], color=s["color"], ls=s["ls"],
+                     lw=1.8, label=s["label"])
+
+    # O(theta^2) reference anchored on Morton Quadtree at theta ~ 0.35
+    ref_mask = (theta_vals >= 0.10) & (theta_vals <= 0.65)
+    anch = np.argmin(np.abs(theta_vals - 0.35))
+    ref_curve = results["morton_qt"]["rms"][anch] * (theta_vals[ref_mask] / theta_vals[anch]) ** 2
+    ax1.semilogy(theta_vals[ref_mask], ref_curve, ":", color="black", lw=1.4, label=r"$\propto \theta^2$")
+
+    theta_crit = 1.0 / np.sqrt(2.0)
+    for ax in (ax1, ax2):
+        ax.axvline(theta_crit, color="0.2", ls="--", lw=1.1, alpha=0.7,
+                   label=r"$\theta = 1/\sqrt{2}$")
+        ax.set_xlabel(r"Opening angle $\theta$", fontsize=12)
+        ax.grid(True, which="both", ls="--", alpha=0.4)
+
+    ax1.set_ylabel(r"RMS relative force error $\epsilon_{\mathrm{RMS}}$", fontsize=11.5)
+    ax1.set_title(rf"RMS Force Error ($N={num_bodies:,}$, {distribution})", fontsize=12.5)
+    ax1.legend(fontsize=8.8, loc="lower right")
+
+    ax2.set_ylabel(r"99th-percentile relative force error $\epsilon_{99\%}$", fontsize=11.5)
+    ax2.set_title(rf"99th-Percentile Force Error ($N={num_bodies:,}$, {distribution})", fontsize=12.5)
+    ax2.legend(fontsize=8.8, loc="lower right")
+
+    plt.tight_layout()
+    out = FIGURES_OUT_DIR / f"accuracy_force_vs_theta_{distribution}.pdf"
+    plt.savefig(out, bbox_inches="tight")
+    print(f"  Saved {out}")
+
+
+# =============================================================================
+# Suite 2: Force Error vs. Performance (Pareto Frontier)
+# =============================================================================
+def run_pareto_suite(num_bodies=20000, sample_size=2000, num_trials=5, distribution="bh_disk"):
+    print(f"\n[Suite 2] Pareto Frontier: Error vs. Runtime "
+          f"(N={num_bodies:,}, M_ref={sample_size:,}, trials={num_trials}, dist={distribution})")
+    theta_vals = np.array([0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
+                           0.55, 0.60, 0.70, 0.80, 0.90, 1.05, 1.20])
+    pos, vel, masses = generate_state(num_bodies, distribution)
+
+    # Subsample target indices for fast exact O(M*N) reference at large N
+    rng = np.random.default_rng(123)
+    if sample_size >= num_bodies:
+        sample_idx = np.arange(num_bodies, dtype=np.int64)
+    else:
+        others = rng.choice(np.arange(1, num_bodies, dtype=np.int64),
+                            size=sample_size - 1, replace=False)
+        sample_idx = np.concatenate(([0], np.sort(others)))
+
+    a_ref = get_accelerations_bf_subset(pos, masses, sample_idx, G, SOFTENING)
+    a_ref_norm = np.linalg.norm(a_ref, axis=1)
+
+    keys = [k for k, v in SOLVERS.items() if v["in_pareto"]]
+    n_th = len(theta_vals)
+
+    rms_err = {k: np.empty(n_th) for k in keys}
+    p99_err = {k: np.empty(n_th) for k in keys}
+    t_full_med = {k: np.empty(n_th) for k in keys}
+    t_trav_med = {k: np.empty(n_th) for k in keys}
+
+    # Build cyclic execution orders to cancel thermal / CPU-boost drift
+    orders = [keys[r:] + keys[:r] for r in range(len(keys))]
+
+    print(f"{'theta':>6} | " + " | ".join(f"{k[:11]:>11} (ms / err)" for k in keys))
+    for i, th in enumerate(theta_vals):
+        full_samples = {k: [] for k in keys}
+        trav_samples = {k: [] for k in keys}
+
+        for trial in range(num_trials):
+            order = orders[trial % len(orders)]
+            for k in order:
+                need_err = (trial == 0)
+                a_app, _, t_full, t_trav = _build_and_eval(
+                    pos, vel, masses, float(th), SOLVERS[k], return_orig_order=need_err
+                )
+                full_samples[k].append(t_full * 1e3)
+                trav_samples[k].append(t_trav * 1e3)
+                if need_err:
+                    rel = np.linalg.norm(a_app[sample_idx] - a_ref, axis=1) / a_ref_norm
+                    rms_err[k][i] = np.sqrt(np.mean(rel * rel))
+                    p99_err[k][i] = np.percentile(rel, 99)
+
+        row_parts = []
+        for k in keys:
+            t_full_med[k][i] = np.median(full_samples[k])
+            t_trav_med[k][i] = np.median(trav_samples[k])
+            row_parts.append(f"{t_full_med[k][i]:5.1f}/{rms_err[k][i]:.1e}")
+        print(f"{th:6.2f} | " + " | ".join(row_parts))
+
+    # Save raw data
+    save_dict = {"theta": theta_vals, "N": num_bodies, "M_ref": len(sample_idx)}
+    for k in keys:
+        save_dict[f"{k}_rms"] = rms_err[k]
+        save_dict[f"{k}_p99"] = p99_err[k]
+        save_dict[f"{k}_t_full_ms"] = t_full_med[k]
+        save_dict[f"{k}_t_trav_ms"] = t_trav_med[k]
+    np.savez(FIGURES_OUT_DIR / f"accuracy_pareto_N{num_bodies}_{distribution}.npz", **save_dict)
+
+    # Plot: Full-step Pareto (RMS left, 99th-pct right)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.4))
+    for k in keys:
+        s = SOLVERS[k]
+        ax1.loglog(t_full_med[k], rms_err[k], marker=s["marker"], color=s["color"],
+                   ls=s["ls"], ms=4.5, lw=1.6, label=s["label"])
+        ax2.loglog(t_full_med[k], p99_err[k], marker=s["marker"], color=s["color"],
+                   ls=s["ls"], ms=4.5, lw=1.6, label=s["label"])
+
+    # Annotate key theta points along Morton Quadtree for orientation
+    for target_th in (0.25, 0.50, 0.80):
+        idx = np.argmin(np.abs(theta_vals - target_th))
+        ax1.annotate(
+            rf"$\theta={theta_vals[idx]:.2f}$",
+            xy=(t_full_med["morton_qt"][idx], rms_err["morton_qt"][idx]),
+            xytext=(6, 4), textcoords="offset points", fontsize=8.5, color="C0"
+        )
+
+    for ax, title, ylabel in [
+        (ax1, rf"Pareto Frontier: RMS Error ($N={num_bodies:,}$)", r"RMS relative force error $\epsilon_{\mathrm{RMS}}$"),
+        (ax2, rf"Pareto Frontier: 99th-Pct Error ($N={num_bodies:,}$)", r"99th-pct relative force error $\epsilon_{99\%}$"),
+    ]:
+        ax.set_xlabel("Median full-timestep time (ms)", fontsize=12)
+        ax.set_ylabel(ylabel, fontsize=11.5)
+        ax.set_title(title, fontsize=12.5)
+        ax.grid(True, which="both", ls="--", alpha=0.4)
+        ax.legend(fontsize=8.5, loc="upper right")
+
+    plt.tight_layout()
+    out = FIGURES_OUT_DIR / f"accuracy_pareto_N{num_bodies}_{distribution}.pdf"
+    plt.savefig(out, bbox_inches="tight")
+    print(f"  Saved {out}")
+
+
+# =============================================================================
+# Suite 3: Dynamical Energy & Momentum Drift over (theta, dt)
+# =============================================================================
+def _measure_dynamical_drift(base_pos, base_vel, base_masses, E0, p0_norm,
+                             theta, substeps, diag_interval, n_checkpoints, spec):
+    """Advances one solver for T = n_checkpoints * diag_interval and evaluates exact E(t_k)."""
+    pos = base_pos.copy()
+    vel = base_vel.copy()
+    masses = base_masses.copy()
+    dt = diag_interval / substeps
+
+    sq_rel_e = np.empty(n_checkpoints, dtype=np.float64)
+    for k in range(n_checkpoints):
+        for _ in range(substeps):
+            min_x, min_y, size = compute_bounds(pos)
+            if spec["builder"] == "bh2":
+                tree = create_quadtree_bh2(pos, masses, min_x, min_y, size)
+                accel, _ = get_accelerations_and_pe_bh2(tree, pos, masses, size, theta, G, SOFTENING)
+            else:
+                codes = (compute_morton_codes if spec["sfc"] == "morton"
+                         else compute_hilbert_codes)(pos, min_x, min_y, size)
+                pos, vel, masses, codes, _ = argsort_and_permute(pos, vel, masses, codes)
+                b = spec["builder"]
+                if b == "qt":
+                    tree = create_quadtree_sfc(pos, masses, codes, size, theta)
+                elif b == "bvh_quartile":
+                    tree = create_bvh_quartile_4ary(pos, masses, theta)
+                elif b == "bvh_sah":
+                    tree = create_bvh_sah_4ary(pos, masses, theta)
+                accel, _ = get_accelerations_and_pe_preorder(tree, pos, masses, G, SOFTENING)
+
+            step_symplectic_euler(pos, vel, accel, dt)
+
+        E_k = compute_exact_energy(pos, vel, masses)
+        rel = (E_k - E0) / E0
+        sq_rel_e[k] = rel * rel
+
+    p_end = np.linalg.norm(np.sum(masses[:, None] * vel, axis=0))
+    return float(np.sqrt(np.mean(sq_rel_e))), float(p_end / p0_norm)
+
+
+def run_energy_surface_suite(num_bodies=500, distribution="bh_disk"):
+    print(f"\n[Suite 3] Dynamical Energy & Momentum Drift over (theta, dt) "
+          f"(N={num_bodies}, dist={distribution})")
+    diag_interval = 0.05
+    n_checkpoints = 10  # T_total = 0.50
+    substeps_arr = np.array([2, 3, 4, 6, 8, 12, 16, 25, 40, 60], dtype=np.int64)
+    dt_vals = diag_interval / substeps_arr
+    theta_vals = np.linspace(0.10, 1.00, 10)
+
+    base_pos, base_vel, base_masses = generate_state(num_bodies, distribution)
+    E0 = compute_exact_energy(base_pos, base_vel, base_masses)
+    p0_norm = float(np.sum(base_masses * np.linalg.norm(base_vel, axis=1)))
+
+    keys = [k for k, v in SOLVERS.items() if v["in_energy"]]
+    e_grids = {k: np.empty((len(dt_vals), len(theta_vals))) for k in keys}
+    p_grids = {k: np.empty((len(dt_vals), len(theta_vals))) for k in keys}
+
+    for k in keys:
+        t0 = time.perf_counter()
+        for i, m_sub in enumerate(substeps_arr):
+            for j, th in enumerate(theta_vals):
+                e_rms, p_rel = _measure_dynamical_drift(
+                    base_pos, base_vel, base_masses, E0, p0_norm,
+                    float(th), int(m_sub), diag_interval, n_checkpoints, SOLVERS[k]
+                )
+                e_grids[k][i, j] = e_rms
+                p_grids[k][i, j] = p_rel
+        print(f"  Completed {k} in {time.perf_counter() - t0:.1f} s")
+
+    # Save raw data
+    save_dict = {"theta": theta_vals, "dt": dt_vals}
+    for k in keys:
+        save_dict[f"{k}_energy_rms"] = e_grids[k]
+        save_dict[f"{k}_momentum_rel"] = p_grids[k]
+    np.savez(FIGURES_OUT_DIR / f"accuracy_energy_grid_{distribution}.npz", **save_dict)
+
+    # Shared color scale across all compared solvers
+    TH, LOG_DT = np.meshgrid(theta_vals, np.log10(dt_vals))
+    log_e = {k: np.log10(np.maximum(e_grids[k], 1e-16)) for k in keys}
+    vmin = min(np.min(arr) for arr in log_e.values())
+    vmax = max(np.max(arr) for arr in log_e.values())
+
+    fig, axes = plt.subplots(1, len(keys), figsize=(5.2 * len(keys), 4.8), sharey=True)
+    if len(keys) == 1:
+        axes = [axes]
+    levels = np.linspace(vmin, vmax, 18)
+
+    for ax, k in zip(axes, keys):
+        cf = ax.contourf(TH, LOG_DT, log_e[k], levels=levels, cmap=cm.viridis)
+        cs = ax.contour(TH, LOG_DT, log_e[k], levels=8, colors="white", linewidths=0.75, alpha=0.85)
+        ax.clabel(cs, inline=True, fontsize=8, fmt="%.1f")
+        ax.axvline(1.0 / np.sqrt(2.0), color="crimson", ls="--", lw=1.2)
+        ax.set_xlabel(r"Opening angle $\theta$", fontsize=11)
+        ax.set_title(SOLVERS[k]["label"], fontsize=12)
+
+    axes[0].set_ylabel(r"$\log_{10}(\Delta t)$", fontsize=11)
+    fig.colorbar(cf, ax=axes, shrink=0.92, pad=0.02,
+                 label=r"$\log_{10}(\epsilon_{E,\mathrm{rms}})$")
+
+    out = FIGURES_OUT_DIR / f"accuracy_energy_contours_{distribution}.pdf"
+    plt.savefig(out, bbox_inches="tight")
+    print(f"  Saved {out}")
+
+
+# =============================================================================
+# CLI Entry Point
+# =============================================================================
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Unified Barnes-Hut / BVH accuracy suite.")
+    parser.add_argument("--force", action="store_true", help="Run Suite 1 (force error vs theta)")
+    parser.add_argument("--pareto", action="store_true", help="Run Suite 2 (error vs runtime Pareto)")
+    parser.add_argument("--energy", action="store_true", help="Run Suite 3 ((theta, dt) energy grid)")
+    parser.add_argument("--dist", choices=["bh_disk", "two_cluster"], default="bh_disk")
+    parser.add_argument("--pareto-n", type=int, default=20000)
+    args = parser.parse_args()
+
+    run_all = not (args.force or args.pareto or args.energy)
+    warmup_and_verify()
+
+    if run_all or args.force:
+        run_force_error_suite(num_bodies=2000, distribution=args.dist)
+    if run_all or args.pareto:
+        run_pareto_suite(num_bodies=args.pareto_n, sample_size=2000, distribution=args.dist)
+    if run_all or args.energy:
+        run_energy_surface_suite(num_bodies=500, distribution=args.dist)
+
+============================================================
 # FILE: benchmarks/benchmark_breakdown.py
 ============================================================
 
@@ -1298,7 +1847,7 @@ from nbody.sfc import (
     sort_bodies_by_hilbert,
     sort_bodies_by_morton,
 )
-from nbody.trees import create_bvh_quartile_4ary, create_bvh_sah_4ary, create_quadtree_sfc
+from nbody.trees import create_bvh_quartile_4ary, create_quadtree_sfc
 
 # Match thesis figure typography
 plt.rcParams["mathtext.fontset"] = "cm"
@@ -2681,6 +3230,47 @@ def _xy_to_hilbert_31(ix, iy):
 
 
 @njit
+def _xy_to_closed_hilbert_31(ix, iy):
+    """Map 31-bit grid coordinates (ix, iy) to a 62-bit center-endpoint closed Hilbert key.
+
+    Depth 0 rotates the SW and SE sub-curves by 180 degrees while leaving NW and NE
+    unchanged, producing a closed Hamiltonian cycle whose endpoints meet at the
+    domain center: (2^30 - 1, 2^30 - 1) <-> (2^30, 2^30 - 1). Depths 1..30 use
+    standard SW-start Hilbert recursion, preserving unit-step continuity and the
+    2-bit-per-depth quadtree contiguous slice property.
+    """
+    x = np.uint64(ix)
+    y = np.uint64(iy)
+    max_int = np.uint64(0x7FFFFFFF)  # 2^31 - 1
+
+    # Depth 0 (k = 30): 180-degree rotation in SW/SE, identity in NW/NE
+    rx = (x >> np.uint64(30)) & np.uint64(1)
+    ry = (y >> np.uint64(30)) & np.uint64(1)
+    h = (np.uint64(3) * rx) ^ ry
+    if ry == np.uint64(0):
+        x ^= max_int
+        y ^= max_int
+
+    # Depths 1..30 (k = 29..0): standard Hilbert recursion inside each quadrant
+    for k in range(29, -1, -1):
+        shift = np.uint64(k)
+        rx = (x >> shift) & np.uint64(1)
+        ry = (y >> shift) & np.uint64(1)
+        quad = (np.uint64(3) * rx) ^ ry
+        h = (h << np.uint64(2)) | quad
+
+        if ry == np.uint64(0):
+            if rx == np.uint64(1):
+                x ^= max_int
+                y ^= max_int
+            tmp = x
+            x = y
+            y = tmp
+
+    return h
+
+
+@njit
 def compute_hilbert_codes(positions, min_x, min_y, size):
     """Compute 62-bit SW-start Hilbert keys on a 2^31 x 2^31 integer grid."""
     num_bodies = len(positions)
@@ -2704,6 +3294,71 @@ def compute_hilbert_codes(positions, min_x, min_y, size):
     return codes
 
 
+@njit
+def _xy_to_closed_hilbert_31(ix, iy):
+    """Map 31-bit grid coordinates (ix, iy) to a 62-bit center-endpoint closed Hilbert key.
+
+    Depth 0 rotates the SW and SE sub-curves by 180 degrees while leaving NW and NE
+    unchanged, producing a closed Hamiltonian cycle whose endpoints meet at the
+    domain center: (2^30 - 1, 2^30 - 1) <-> (2^30, 2^30 - 1). Depths 1..30 use
+    standard SW-start Hilbert recursion, preserving unit-step continuity and the
+    2-bit-per-depth quadtree contiguous slice property.
+    """
+    x = np.uint64(ix)
+    y = np.uint64(iy)
+    max_int = np.uint64(0x7FFFFFFF)  # 2^31 - 1
+
+    # Depth 0 (k = 30): 180-degree rotation in SW/SE, identity in NW/NE
+    rx = (x >> np.uint64(30)) & np.uint64(1)
+    ry = (y >> np.uint64(30)) & np.uint64(1)
+    h = (np.uint64(3) * rx) ^ ry
+    if ry == np.uint64(0):
+        x ^= max_int
+        y ^= max_int
+
+    # Depths 1..30 (k = 29..0): standard Hilbert recursion inside each quadrant
+    for k in range(29, -1, -1):
+        shift = np.uint64(k)
+        rx = (x >> shift) & np.uint64(1)
+        ry = (y >> shift) & np.uint64(1)
+        quad = (np.uint64(3) * rx) ^ ry
+        h = (h << np.uint64(2)) | quad
+
+        if ry == np.uint64(0):
+            if rx == np.uint64(1):
+                x ^= max_int
+                y ^= max_int
+            tmp = x
+            x = y
+            y = tmp
+
+    return h
+
+
+@njit
+def compute_closed_hilbert_codes(positions, min_x, min_y, size):
+    """Compute 62-bit center-endpoint closed Hilbert keys on a 2^31 x 2^31 grid."""
+    num_bodies = len(positions)
+    codes = np.empty(num_bodies, dtype=np.uint64)
+    scale = 2147483648.0 / size  # 2^31 / size
+    max_int = np.int64(2147483647)
+
+    for i in range(num_bodies):
+        ix = np.int64((positions[i, 0] - min_x) * scale)
+        iy = np.int64((positions[i, 1] - min_y) * scale)
+        if ix < 0:
+            ix = 0
+        elif ix > max_int:
+            ix = max_int
+        if iy < 0:
+            iy = 0
+        elif iy > max_int:
+            iy = max_int
+        codes[i] = _xy_to_closed_hilbert_31(ix, iy)
+
+    return codes
+
+    
 @njit
 def permute_bodies(positions, velocities, masses, codes, order):
     """Permute particle state arrays and SFC keys according to ``order``."""
@@ -2756,6 +3411,16 @@ def sort_bodies_by_hilbert(positions, velocities, masses, min_x, min_y, size):
     )
     return new_pos, new_vel, new_masses, new_codes
 
+
+@njit
+def sort_bodies_by_closed_hilbert(positions, velocities, masses, min_x, min_y, size):
+    """Compute closed Hilbert codes and physically reorder body arrays."""
+    codes = compute_closed_hilbert_codes(positions, min_x, min_y, size)
+    order = np.argsort(codes)
+    new_pos, new_vel, new_masses, new_codes = permute_bodies(
+        positions, velocities, masses, codes, order
+    )
+    return new_pos, new_vel, new_masses, new_codes
 
 ============================================================
 # FILE: nbody/trees.py
