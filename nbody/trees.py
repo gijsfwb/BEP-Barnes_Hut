@@ -797,3 +797,196 @@ def create_bvh_sah_4ary(positions, masses, theta, use_bmax=False):
             sp += 1
 
     return tree[:node_counter]
+
+
+
+# ===========================================================================
+# 6. 4-ary SFC Bit-Split BVH (Path-Compressed Tight-AABB Quadtree)
+# ===========================================================================
+
+
+@njit
+def _highest_2bit_shift(diff):
+    """Return the even bit shift (0, 2, ..., 62) of the highest non-zero 2-bit digit in uint64 diff."""
+    shift = np.int64(0)
+    if (diff >> np.uint64(32)) != np.uint64(0):
+        diff >>= np.uint64(32)
+        shift += 32
+    if (diff >> np.uint64(16)) != np.uint64(0):
+        diff >>= np.uint64(16)
+        shift += 16
+    if (diff >> np.uint64(8)) != np.uint64(0):
+        diff >>= np.uint64(8)
+        shift += 8
+    if (diff >> np.uint64(4)) != np.uint64(0):
+        diff >>= np.uint64(4)
+        shift += 4
+    if (diff >> np.uint64(2)) != np.uint64(0):
+        shift += 2
+    return shift
+
+
+@njit
+def create_bvh_sfc_4ary(positions, masses, codes, theta, use_bmax=False):
+    """Build a 4-ary path-compressed tight-AABB BVH using 2-bit SFC key prefixes."""
+    num_bodies = len(positions)
+    if num_bodies == 0:
+        return np.empty((0, PREORDER_NUM_COLS), dtype=np.float64)
+
+    max_nodes = max(num_bodies * 2 + 4, 16)
+    tree = np.empty((max_nodes, PREORDER_NUM_COLS), dtype=np.float64)
+    aabb = np.empty((max_nodes, 4), dtype=np.float64)  # [min_x, max_x, min_y, max_y]
+
+    eff_theta = theta if theta > 1e-12 else 1e-12
+    inv_theta_sq = 1.0 / (eff_theta * eff_theta)
+
+    stack_start = np.empty(256, dtype=np.int64)
+    stack_end = np.empty(256, dtype=np.int64)
+    stack_start[0] = 0
+    stack_end[0] = num_bodies
+    sp = 1
+    node_counter = 0
+
+    while sp > 0:
+        sp -= 1
+        start = stack_start[sp]
+        end = stack_end[sp]
+
+        # Completion marker: aggregate mass, CoM, tight AABB, and crit_r2 from direct children
+        if start == -1:
+            p = end
+            tree[p, SKIP_IDX] = float(node_counter)
+
+            c = p + 1
+            total_mass = 0.0
+            wx = 0.0
+            wy = 0.0
+            min_x = aabb[c, 0]
+            max_x = aabb[c, 1]
+            min_y = aabb[c, 2]
+            max_y = aabb[c, 3]
+
+            while c < node_counter:
+                cm = tree[c, MASS_IDX]
+                total_mass += cm
+                wx += tree[c, COM_X_IDX] * cm
+                wy += tree[c, COM_Y_IDX] * cm
+                if aabb[c, 0] < min_x:
+                    min_x = aabb[c, 0]
+                if aabb[c, 1] > max_x:
+                    max_x = aabb[c, 1]
+                if aabb[c, 2] < min_y:
+                    min_y = aabb[c, 2]
+                if aabb[c, 3] > max_y:
+                    max_y = aabb[c, 3]
+                c = int(tree[c, SKIP_IDX])
+
+            aabb[p, 0] = min_x
+            aabb[p, 1] = max_x
+            aabb[p, 2] = min_y
+            aabb[p, 3] = max_y
+
+            com_x = wx / total_mass
+            com_y = wy / total_mass
+            tree[p, MASS_IDX] = total_mass
+            tree[p, COM_X_IDX] = com_x
+            tree[p, COM_Y_IDX] = com_y
+
+            if use_bmax:
+                rx = (com_x - min_x) if (com_x - min_x) > (max_x - com_x) else (max_x - com_x)
+                ry = (com_y - min_y) if (com_y - min_y) > (max_y - com_y) else (max_y - com_y)
+                tree[p, CRIT_R2_IDX] = (rx * rx + ry * ry) * inv_theta_sq
+            else:
+                dx_box = max_x - min_x
+                dy_box = max_y - min_y
+                s_box = dx_box if dx_box > dy_box else dy_box
+                tree[p, CRIT_R2_IDX] = s_box * s_box * inv_theta_sq
+            continue
+
+        node_idx = node_counter
+        node_counter += 1
+        count = end - start
+
+        # Single-body leaf
+        if count == 1:
+            px = positions[start, 0]
+            py = positions[start, 1]
+            tree[node_idx, MASS_IDX] = masses[start]
+            tree[node_idx, COM_X_IDX] = px
+            tree[node_idx, COM_Y_IDX] = py
+            tree[node_idx, CRIT_R2_IDX] = 0.0
+            tree[node_idx, SKIP_IDX] = float(node_counter)
+            aabb[node_idx, 0] = px
+            aabb[node_idx, 1] = px
+            aabb[node_idx, 2] = py
+            aabb[node_idx, 3] = py
+            continue
+
+        # Push completion marker first
+        stack_start[sp] = -1
+        stack_end[sp] = node_idx
+        sp += 1
+
+        # 2-body fast path: always splits into two direct leaves
+        if count == 2:
+            stack_start[sp] = start + 1
+            stack_end[sp] = end
+            sp += 1
+            stack_start[sp] = start
+            stack_end[sp] = start + 1
+            sp += 1
+            continue
+
+        diff = codes[start] ^ codes[end - 1]
+
+        # Identical quantized SFC keys: fall back to balanced quartile split
+        if diff == np.uint64(0):
+            k = 4 if count >= 4 else count
+            for child_i in range(k - 1, -1, -1):
+                stack_start[sp] = start + (child_i * count) // k
+                stack_end[sp] = start + ((child_i + 1) * count) // k
+                sp += 1
+            continue
+
+        shift = _highest_2bit_shift(diff)
+        q_first = (codes[start] >> shift) & np.uint64(3)
+        q_last = (codes[end - 1] >> shift) & np.uint64(3)
+
+        # Locate quadrant split boundaries; q_first < q_last is guaranteed
+        if q_first == np.uint64(0):
+            s1 = _lower_bound_digit(codes, start, end, shift, np.uint64(1))
+        else:
+            s1 = start
+
+        if q_last >= np.uint64(2):
+            if q_first < np.uint64(2):
+                s2 = _lower_bound_digit(codes, s1, end, shift, np.uint64(2))
+            else:
+                s2 = s1
+        else:
+            s2 = end
+
+        if q_last == np.uint64(3):
+            s3 = _lower_bound_digit(codes, s2, end, shift, np.uint64(3))
+        else:
+            s3 = end
+
+        # Push non-empty children in reverse order (3 -> 2 -> 1 -> 0) to preserve SFC pre-order
+        if end > s3:
+            stack_start[sp] = s3
+            stack_end[sp] = end
+            sp += 1
+        if s3 > s2:
+            stack_start[sp] = s2
+            stack_end[sp] = s3
+            sp += 1
+        if s2 > s1:
+            stack_start[sp] = s1
+            stack_end[sp] = s2
+            sp += 1
+        if s1 > start:
+            stack_start[sp] = start
+            stack_end[sp] = s1
+            sp += 1
+
+    return tree[:node_counter]

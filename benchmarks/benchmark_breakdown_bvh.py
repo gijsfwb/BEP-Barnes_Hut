@@ -1,5 +1,5 @@
 """Interleaved per-phase timing breakdown and traversal-work diagnostics:
-Morton QT vs Hilbert QT vs Hilbert Quartile BVH vs Hilbert 1D-SAH BVH."""
+Morton QT vs Hilbert QT vs Hilbert Quartile BVH vs Hilbert 1D-SAH BVH vs Hilbert SFC-BVH."""
 
 import time
 import numpy as np
@@ -24,6 +24,7 @@ from nbody.sfc import argsort_and_permute, compute_hilbert_codes, compute_morton
 from nbody.trees import (
     create_bvh_quartile_4ary,
     create_bvh_sah_4ary,
+    create_bvh_sfc_4ary,
     create_quadtree_sfc,
 )
 
@@ -33,23 +34,31 @@ plt.rcParams["font.family"] = "serif"
 FIGURES_OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 N_VALUES = [1000, 10000, 50000, 100000]
-NUM_TRIALS = 8              # Multiple of 4 for balanced Latin-square ordering
+NUM_TRIALS = 10             # Multiple of 5 for balanced Latin-square ordering
 TARGET_TRIAL_TIME_S = 0.2
 MIN_STEPS = 5
 MAX_STEPS = 200
 
-VARIANT_KEYS = ("morton_qt", "hilbert_qt", "hilbert_bvh_q", "hilbert_bvh_sah")
+VARIANT_KEYS = (
+    "morton_qt",
+    "hilbert_qt",
+    "hilbert_bvh_q",
+    "hilbert_bvh_sah",
+    "hilbert_bvh_sfc",
+)
 VARIANT_LABELS = [
     "Morton\nQuadtree",
     "Hilbert\nQuadtree",
     "Hilbert\nQuartile BVH",
     "Hilbert\n1D-SAH BVH",
+    "Hilbert\nSFC-BVH",
 ]
 VARIANT_SHORT = {
     "morton_qt": "Morton QT",
     "hilbert_qt": "Hilbert QT",
     "hilbert_bvh_q": "Hilbert Quart BVH",
     "hilbert_bvh_sah": "Hilbert SAH BVH",
+    "hilbert_bvh_sfc": "Hilbert SFC-BVH",
 }
 PHASE_LABELS = [
     "SFC Indexing",
@@ -60,11 +69,9 @@ PHASE_LABELS = [
 ]
 PHASE_COLORS = ["#8e44ad", "#e67e22", "#2980b9", "#c0392b", "#7f8c8d"]
 
+# Cyclic 5x5 Latin square so every variant runs in slots 0..4 equally often
 TRIAL_ORDERS = [
-    ("morton_qt", "hilbert_qt", "hilbert_bvh_q", "hilbert_bvh_sah"),
-    ("hilbert_qt", "hilbert_bvh_q", "hilbert_bvh_sah", "morton_qt"),
-    ("hilbert_bvh_q", "hilbert_bvh_sah", "morton_qt", "hilbert_qt"),
-    ("hilbert_bvh_sah", "morton_qt", "hilbert_qt", "hilbert_bvh_q"),
+    VARIANT_KEYS[i:] + VARIANT_KEYS[:i] for i in range(len(VARIANT_KEYS))
 ]
 
 # Maps each variant to (SFC code function, tree builder kind)
@@ -73,6 +80,7 @@ VARIANT_SPECS = {
     "hilbert_qt": (compute_hilbert_codes, "qt"),
     "hilbert_bvh_q": (compute_hilbert_codes, "bvh_quartile"),
     "hilbert_bvh_sah": (compute_hilbert_codes, "bvh_sah"),
+    "hilbert_bvh_sfc": (compute_hilbert_codes, "bvh_sfc"),
 }
 
 
@@ -107,6 +115,18 @@ def count_traversal_work(tree, positions, softening=SOFTENING):
     return total_visits, total_interactions
 
 
+def _build_tree(pos, masses, codes, size, builder_kind):
+    if builder_kind == "qt":
+        return create_quadtree_sfc(pos, masses, codes, size, THETA)
+    if builder_kind == "bvh_quartile":
+        return create_bvh_quartile_4ary(pos, masses, THETA)
+    if builder_kind == "bvh_sah":
+        return create_bvh_sah_4ary(pos, masses, THETA)
+    if builder_kind == "bvh_sfc":
+        return create_bvh_sfc_4ary(pos, masses, codes, THETA)
+    raise ValueError(f"Unknown builder_kind: {builder_kind!r}")
+
+
 def _profile_variant(base_pos, base_vel, base_masses, steps, code_fn, builder_kind):
     """Profile per-step phase timings (ms): [index, sort, build, traverse, other]."""
     pos, vel, masses = base_pos.copy(), base_vel.copy(), base_masses.copy()
@@ -120,14 +140,7 @@ def _profile_variant(base_pos, base_vel, base_masses, steps, code_fn, builder_ki
         t2 = time.perf_counter()
         pos, vel, masses, codes, _ = argsort_and_permute(pos, vel, masses, codes)
         t3 = time.perf_counter()
-        if builder_kind == "qt":
-            tree = create_quadtree_sfc(pos, masses, codes, size, THETA)
-        elif builder_kind == "bvh_quartile":
-            tree = create_bvh_quartile_4ary(pos, masses, THETA)
-        elif builder_kind == "bvh_sah":
-            tree = create_bvh_sah_4ary(pos, masses, THETA)
-        else:
-            raise ValueError(f"Unknown builder_kind: {builder_kind!r}")
+        tree = _build_tree(pos, masses, codes, size, builder_kind)
         t4 = time.perf_counter()
         accel, _ = get_accelerations_and_pe_preorder(tree, pos, masses, G, SOFTENING)
         t5 = time.perf_counter()
@@ -148,14 +161,7 @@ def measure_tree_stats(base_pos, base_vel, base_masses, code_fn, builder_kind):
     min_x, min_y, size = compute_bounds(base_pos)
     codes = code_fn(base_pos, min_x, min_y, size)
     p_s, _, m_s, c_s, _ = argsort_and_permute(base_pos, base_vel, base_masses, codes)
-    if builder_kind == "qt":
-        tree = create_quadtree_sfc(p_s, m_s, c_s, size, THETA)
-    elif builder_kind == "bvh_quartile":
-        tree = create_bvh_quartile_4ary(p_s, m_s, THETA)
-    elif builder_kind == "bvh_sah":
-        tree = create_bvh_sah_4ary(p_s, m_s, THETA)
-    else:
-        raise ValueError(f"Unknown builder_kind: {builder_kind!r}")
+    tree = _build_tree(p_s, m_s, c_s, size, builder_kind)
     visits, interactions = count_traversal_work(tree, p_s, SOFTENING)
     return len(tree), int(visits), int(interactions)
 
@@ -170,7 +176,7 @@ def choose_dynamic_steps(base_pos, base_vel, base_masses):
 
 
 if __name__ == "__main__":
-    print("Warming up Numba JIT kernels...")
+    print("Warming up Numba JIT kernels across all 5 variants...")
     w_pos, w_vel, w_masses = generate_initial_state(16)
     for key in VARIANT_KEYS:
         code_fn, builder_kind = VARIANT_SPECS[key]
@@ -238,9 +244,9 @@ if __name__ == "__main__":
     # Figure 1: Full Timestep Phase Breakdown
     # -----------------------------------------------------------------------
     x = np.arange(len(VARIANT_KEYS))
-    bar_width = 0.55
+    bar_width = 0.58
 
-    fig1, axes1 = plt.subplots(2, 2, figsize=(13, 9.5))
+    fig1, axes1 = plt.subplots(2, 2, figsize=(15, 9.8))
     for idx, n in enumerate(N_VALUES):
         ax = axes1.flatten()[idx]
         mat = results[n]
@@ -256,7 +262,7 @@ if __name__ == "__main__":
             bottoms += vals
 
         max_h = np.max(bottoms)
-        ax.set_ylim(0, max_h * 1.22)
+        ax.set_ylim(0, max_h * 1.24)
         for v_idx, key in enumerate(VARIANT_KEYS):
             tot = bottoms[v_idx]
             trav_pct = 100.0 * mat[v_idx, 3] / tot
@@ -264,23 +270,23 @@ if __name__ == "__main__":
             ax.text(
                 x[v_idx], tot + 0.02 * max_h,
                 f"{tot:.1f} ms ({trav_pct:.0f}%)\n{v_per_b:.0f} vis/b",
-                ha="center", va="bottom", fontsize=8.2,
+                ha="center", va="bottom", fontsize=7.6,
             )
 
         ax.set_xticks(x)
-        ax.set_xticklabels(VARIANT_LABELS, fontsize=9.5)
+        ax.set_xticklabels(VARIANT_LABELS, fontsize=8.8)
         ax.set_ylabel(r"Median time per step (ms)", fontsize=11)
         ax.set_title(rf"Full Timestep Breakdown ($N = {n:,}$, $\theta = {THETA}$)", fontsize=12)
         ax.grid(True, axis="y", linestyle="--", alpha=0.5)
 
     fig1.legend(loc="upper center", bbox_to_anchor=(0.5, 0.99), ncol=5, fontsize=10, frameon=True)
     plt.tight_layout(rect=[0, 0, 1, 0.94])
-    fig1.savefig(FIGURES_OUT_DIR / "benchmark_phase_breakdown_bvh_sah.pdf", bbox_inches="tight")
+    fig1.savefig(FIGURES_OUT_DIR / "benchmark_phase_breakdown_bvh_all.pdf", bbox_inches="tight")
 
     # -----------------------------------------------------------------------
     # Figure 2: Non-Traversal Overhead Only
     # -----------------------------------------------------------------------
-    fig2, axes2 = plt.subplots(2, 2, figsize=(13, 9.5))
+    fig2, axes2 = plt.subplots(2, 2, figsize=(15, 9.8))
     overhead_indices = [0, 1, 2, 4]
 
     for idx, n in enumerate(N_VALUES):
@@ -298,7 +304,7 @@ if __name__ == "__main__":
             bottoms += vals
 
         max_h = np.max(bottoms)
-        ax.set_ylim(0, max_h * 1.22)
+        ax.set_ylim(0, max_h * 1.24)
         for v_idx in range(len(VARIANT_KEYS)):
             tot_ovh = bottoms[v_idx]
             idx_ms = mat[v_idx, 0]
@@ -306,16 +312,16 @@ if __name__ == "__main__":
             ax.text(
                 x[v_idx], tot_ovh + 0.02 * max_h,
                 f"{tot_ovh:.2f} ms\n(idx:{idx_ms:.2f}, bld:{build_ms:.2f})",
-                ha="center", va="bottom", fontsize=8.0,
+                ha="center", va="bottom", fontsize=7.4,
             )
 
         ax.set_xticks(x)
-        ax.set_xticklabels(VARIANT_LABELS, fontsize=9.5)
+        ax.set_xticklabels(VARIANT_LABELS, fontsize=8.8)
         ax.set_ylabel(r"Non-traversal overhead (ms)", fontsize=11)
         ax.set_title(rf"Tree & Sorting Overhead Only ($N = {n:,}$)", fontsize=12)
         ax.grid(True, axis="y", linestyle="--", alpha=0.5)
 
     fig2.legend(loc="upper center", bbox_to_anchor=(0.5, 0.99), ncol=4, fontsize=10, frameon=True)
     plt.tight_layout(rect=[0, 0, 1, 0.94])
-    fig2.savefig(FIGURES_OUT_DIR / "benchmark_overhead_breakdown_bvh_sah.pdf", bbox_inches="tight")
+    fig2.savefig(FIGURES_OUT_DIR / "benchmark_overhead_breakdown_bvh_all.pdf", bbox_inches="tight")
     plt.show()
