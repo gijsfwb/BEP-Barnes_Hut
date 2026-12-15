@@ -9,7 +9,6 @@ Sub-benchmarks (selectable via CLI flags):
 """
 
 import argparse
-import itertools
 import time
 import numpy as np
 import matplotlib.pyplot as plt
@@ -28,6 +27,7 @@ from nbody.sfc import argsort_and_permute, compute_hilbert_codes, compute_morton
 from nbody.trees import (
     create_bvh_quartile_4ary,
     create_bvh_sah_4ary,
+    create_bvh_sfc_4ary,
     create_quadtree_bh2,
     create_quadtree_sfc,
 )
@@ -40,8 +40,8 @@ FIGURES_OUT_DIR.mkdir(parents=True, exist_ok=True)
 # =============================================================================
 # Solver Registry
 # =============================================================================
-# Adding a new tree or MAC only requires adding an entry here and one branch
-# in `_build_and_eval`.
+# Adding a new tree or MAC (e.g., use_bmax=True) only requires adding an entry
+# here (and one branch in `_build_tree` if it uses a new builder function).
 SOLVERS = {
     "bh2": {
         "label": "Original QT (BH2)",
@@ -80,6 +80,7 @@ SOLVERS = {
         "label": "Morton 4-ary Quartile BVH",
         "sfc": "morton",
         "builder": "bvh_quartile",
+        "use_bmax": False,
         "color": "crimson",
         "marker": "^",
         "ls": "--",
@@ -91,6 +92,7 @@ SOLVERS = {
         "label": "Hilbert 4-ary Quartile BVH",
         "sfc": "hilbert",
         "builder": "bvh_quartile",
+        "use_bmax": False,
         "color": "seagreen",
         "marker": "v",
         "ls": "-",
@@ -102,8 +104,33 @@ SOLVERS = {
         "label": "Hilbert 4-ary 1D-SAH BVH",
         "sfc": "hilbert",
         "builder": "bvh_sah",
+        "use_bmax": False,
         "color": "rebeccapurple",
         "marker": "D",
+        "ls": "-",
+        "in_force": True,
+        "in_pareto": True,
+        "in_energy": True,
+    },
+    "morton_bvh_sfc": {
+        "label": "Morton 4-ary SFC-BVH",
+        "sfc": "morton",
+        "builder": "bvh_sfc",
+        "use_bmax": False,
+        "color": "teal",
+        "marker": "P",
+        "ls": "--",
+        "in_force": False,   # Identical bounding boxes to hilbert_bvh_sfc
+        "in_pareto": True,
+        "in_energy": False,  # Identical trajectory to hilbert_bvh_sfc
+    },
+    "hilbert_bvh_sfc": {
+        "label": "Hilbert 4-ary SFC-BVH",
+        "sfc": "hilbert",
+        "builder": "bvh_sfc",
+        "use_bmax": False,
+        "color": "darkgoldenrod",
+        "marker": "*",
         "ls": "-",
         "in_force": True,
         "in_pareto": True,
@@ -176,6 +203,20 @@ def compute_exact_energy(pos, vel, masses):
 # =============================================================================
 # Unified Solver Evaluation & Timing Adapter
 # =============================================================================
+def _build_tree(p_s, m_s, c_s, size, theta, spec):
+    b = spec["builder"]
+    use_bmax = spec.get("use_bmax", False)
+    if b == "qt":
+        return create_quadtree_sfc(p_s, m_s, c_s, size, theta)
+    if b == "bvh_quartile":
+        return create_bvh_quartile_4ary(p_s, m_s, theta, use_bmax=use_bmax)
+    if b == "bvh_sah":
+        return create_bvh_sah_4ary(p_s, m_s, theta, use_bmax=use_bmax)
+    if b == "bvh_sfc":
+        return create_bvh_sfc_4ary(p_s, m_s, c_s, theta, use_bmax=use_bmax)
+    raise ValueError(f"Unknown builder: {b!r}")
+
+
 def _build_and_eval(pos, vel, masses, theta, spec, return_orig_order=True):
     """
     Executes one force evaluation (bounds + SFC sort + tree build + traversal).
@@ -199,16 +240,7 @@ def _build_and_eval(pos, vel, masses, theta, spec, return_orig_order=True):
         raise ValueError(f"Unknown SFC: {spec['sfc']!r}")
 
     p_s, _, m_s, c_s, order = argsort_and_permute(pos, vel, masses, codes)
-
-    b = spec["builder"]
-    if b == "qt":
-        tree = create_quadtree_sfc(p_s, m_s, c_s, size, theta)
-    elif b == "bvh_quartile":
-        tree = create_bvh_quartile_4ary(p_s, m_s, theta)
-    elif b == "bvh_sah":
-        tree = create_bvh_sah_4ary(p_s, m_s, theta)
-    else:
-        raise ValueError(f"Unknown builder: {b!r}")
+    tree = _build_tree(p_s, m_s, c_s, size, theta, spec)
 
     t_tr0 = time.perf_counter()
     acc_s, pe = get_accelerations_and_pe_preorder(tree, p_s, m_s, G, SOFTENING)
@@ -226,7 +258,7 @@ def _build_and_eval(pos, vel, masses, theta, spec, return_orig_order=True):
 
 
 def warmup_and_verify():
-    """Compiles all Numba kernels and checks BF subset + quadtree equivalence."""
+    """Compiles all Numba kernels and checks BF subset, QT, and SFC-BVH equivalence."""
     pos, vel, masses = generate_state(128, "bh_disk")
     idx_all = np.arange(len(masses), dtype=np.int64)
     a_bf, _ = get_accelerations_and_pe_bf(pos, masses, G, SOFTENING)
@@ -241,8 +273,18 @@ def warmup_and_verify():
     norm_bh2 = np.linalg.norm(accs["bh2"], axis=1)
     d_morton = np.max(np.linalg.norm(accs["morton_qt"] - accs["bh2"], axis=1) / norm_bh2)
     d_hilbert = np.max(np.linalg.norm(accs["hilbert_qt"] - accs["bh2"], axis=1) / norm_bh2)
-    print(f"Warmup OK | BF-subset err={sub_err:.2e} | "
-          f"QT equivalence vs BH2: Morton={d_morton:.2e}, Hilbert={d_hilbert:.2e}")
+
+    norm_sfc = np.linalg.norm(accs["hilbert_bvh_sfc"], axis=1)
+    d_sfc_bvh = np.max(
+        np.linalg.norm(accs["morton_bvh_sfc"] - accs["hilbert_bvh_sfc"], axis=1) / norm_sfc
+    )
+    assert d_sfc_bvh < 1e-13, f"Morton vs Hilbert SFC-BVH mismatch: {d_sfc_bvh:.3e}"
+
+    print(
+        f"Warmup OK | BF-subset err={sub_err:.2e} | "
+        f"QT vs BH2: Morton={d_morton:.2e}, Hilbert={d_hilbert:.2e} | "
+        f"SFC-BVH Morton vs Hilbert={d_sfc_bvh:.2e}"
+    )
 
 
 # =============================================================================
@@ -282,31 +324,39 @@ def run_force_error_suite(num_bodies=2000, distribution="bh_disk"):
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.2), sharex=True)
     for k in keys:
         s = SOLVERS[k]
-        ax1.semilogy(theta_vals, results[k]["rms"], color=s["color"], ls=s["ls"],
-                     lw=1.8, label=s["label"])
-        ax2.semilogy(theta_vals, results[k]["p99"], color=s["color"], ls=s["ls"],
-                     lw=1.8, label=s["label"])
+        ax1.semilogy(
+            theta_vals, results[k]["rms"], color=s["color"], ls=s["ls"],
+            lw=1.8, label=s["label"]
+        )
+        ax2.semilogy(
+            theta_vals, results[k]["p99"], color=s["color"], ls=s["ls"],
+            lw=1.8, label=s["label"]
+        )
 
     # O(theta^2) reference anchored on Morton Quadtree at theta ~ 0.35
     ref_mask = (theta_vals >= 0.10) & (theta_vals <= 0.65)
     anch = np.argmin(np.abs(theta_vals - 0.35))
     ref_curve = results["morton_qt"]["rms"][anch] * (theta_vals[ref_mask] / theta_vals[anch]) ** 2
-    ax1.semilogy(theta_vals[ref_mask], ref_curve, ":", color="black", lw=1.4, label=r"$\propto \theta^2$")
+    ax1.semilogy(
+        theta_vals[ref_mask], ref_curve, ":", color="black", lw=1.4, label=r"$\propto \theta^2$"
+    )
 
     theta_crit = 1.0 / np.sqrt(2.0)
     for ax in (ax1, ax2):
-        ax.axvline(theta_crit, color="0.2", ls="--", lw=1.1, alpha=0.7,
-                   label=r"$\theta = 1/\sqrt{2}$")
+        ax.axvline(
+            theta_crit, color="0.2", ls="--", lw=1.1, alpha=0.7,
+            label=r"$\theta = 1/\sqrt{2}$"
+        )
         ax.set_xlabel(r"Opening angle $\theta$", fontsize=12)
         ax.grid(True, which="both", ls="--", alpha=0.4)
 
     ax1.set_ylabel(r"RMS relative force error $\epsilon_{\mathrm{RMS}}$", fontsize=11.5)
     ax1.set_title(rf"RMS Force Error ($N={num_bodies:,}$, {distribution})", fontsize=12.5)
-    ax1.legend(fontsize=8.8, loc="lower right")
+    ax1.legend(fontsize=8.6, loc="lower right")
 
     ax2.set_ylabel(r"99th-percentile relative force error $\epsilon_{99\%}$", fontsize=11.5)
     ax2.set_title(rf"99th-Percentile Force Error ($N={num_bodies:,}$, {distribution})", fontsize=12.5)
-    ax2.legend(fontsize=8.8, loc="lower right")
+    ax2.legend(fontsize=8.6, loc="lower right")
 
     plt.tight_layout()
     out = FIGURES_OUT_DIR / f"accuracy_force_vs_theta_{distribution}.pdf"
@@ -317,11 +367,19 @@ def run_force_error_suite(num_bodies=2000, distribution="bh_disk"):
 # =============================================================================
 # Suite 2: Force Error vs. Performance (Pareto Frontier)
 # =============================================================================
-def run_pareto_suite(num_bodies=20000, sample_size=2000, num_trials=5, distribution="bh_disk"):
-    print(f"\n[Suite 2] Pareto Frontier: Error vs. Runtime "
-          f"(N={num_bodies:,}, M_ref={sample_size:,}, trials={num_trials}, dist={distribution})")
-    theta_vals = np.array([0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
-                           0.55, 0.60, 0.70, 0.80, 0.90, 1.05, 1.20])
+def run_pareto_suite(num_bodies=20000, sample_size=2000, num_trials=None, distribution="bh_disk"):
+    keys = [k for k, v in SOLVERS.items() if v["in_pareto"]]
+    if num_trials is None:
+        num_trials = len(keys)  # Exact 1x cyclic Latin square across all active Pareto solvers
+
+    print(
+        f"\n[Suite 2] Pareto Frontier: Error vs. Runtime "
+        f"(N={num_bodies:,}, M_ref={sample_size:,}, trials={num_trials}, dist={distribution})"
+    )
+    theta_vals = np.array([
+        0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
+        0.55, 0.60, 0.70, 0.80, 0.90, 1.05, 1.20,
+    ])
     pos, vel, masses = generate_state(num_bodies, distribution)
 
     # Subsample target indices for fast exact O(M*N) reference at large N
@@ -329,25 +387,25 @@ def run_pareto_suite(num_bodies=20000, sample_size=2000, num_trials=5, distribut
     if sample_size >= num_bodies:
         sample_idx = np.arange(num_bodies, dtype=np.int64)
     else:
-        others = rng.choice(np.arange(1, num_bodies, dtype=np.int64),
-                            size=sample_size - 1, replace=False)
+        others = rng.choice(
+            np.arange(1, num_bodies, dtype=np.int64),
+            size=sample_size - 1, replace=False
+        )
         sample_idx = np.concatenate(([0], np.sort(others)))
 
     a_ref = get_accelerations_bf_subset(pos, masses, sample_idx, G, SOFTENING)
     a_ref_norm = np.linalg.norm(a_ref, axis=1)
 
-    keys = [k for k, v in SOLVERS.items() if v["in_pareto"]]
     n_th = len(theta_vals)
-
     rms_err = {k: np.empty(n_th) for k in keys}
     p99_err = {k: np.empty(n_th) for k in keys}
     t_full_med = {k: np.empty(n_th) for k in keys}
     t_trav_med = {k: np.empty(n_th) for k in keys}
 
-    # Build cyclic execution orders to cancel thermal / CPU-boost drift
+    # Cyclic execution orders to cancel thermal / CPU-boost drift
     orders = [keys[r:] + keys[:r] for r in range(len(keys))]
 
-    print(f"{'theta':>6} | " + " | ".join(f"{k[:11]:>11} (ms / err)" for k in keys))
+    print(f"{'theta':>6} | " + " | ".join(f"{k[:11]:>13}" for k in keys))
     for i, th in enumerate(theta_vals):
         full_samples = {k: [] for k in keys}
         trav_samples = {k: [] for k in keys}
@@ -383,13 +441,18 @@ def run_pareto_suite(num_bodies=20000, sample_size=2000, num_trials=5, distribut
     np.savez(FIGURES_OUT_DIR / f"accuracy_pareto_N{num_bodies}_{distribution}.npz", **save_dict)
 
     # Plot: Full-step Pareto (RMS left, 99th-pct right)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.4))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.2, 5.5))
     for k in keys:
         s = SOLVERS[k]
-        ax1.loglog(t_full_med[k], rms_err[k], marker=s["marker"], color=s["color"],
-                   ls=s["ls"], ms=4.5, lw=1.6, label=s["label"])
-        ax2.loglog(t_full_med[k], p99_err[k], marker=s["marker"], color=s["color"],
-                   ls=s["ls"], ms=4.5, lw=1.6, label=s["label"])
+        ms = 6.0 if s["marker"] == "*" else 4.5
+        ax1.loglog(
+            t_full_med[k], rms_err[k], marker=s["marker"], color=s["color"],
+            ls=s["ls"], ms=ms, lw=1.6, label=s["label"]
+        )
+        ax2.loglog(
+            t_full_med[k], p99_err[k], marker=s["marker"], color=s["color"],
+            ls=s["ls"], ms=ms, lw=1.6, label=s["label"]
+        )
 
     # Annotate key theta points along Morton Quadtree for orientation
     for target_th in (0.25, 0.50, 0.80):
@@ -408,7 +471,7 @@ def run_pareto_suite(num_bodies=20000, sample_size=2000, num_trials=5, distribut
         ax.set_ylabel(ylabel, fontsize=11.5)
         ax.set_title(title, fontsize=12.5)
         ax.grid(True, which="both", ls="--", alpha=0.4)
-        ax.legend(fontsize=8.5, loc="upper right")
+        ax.legend(fontsize=8.2, loc="upper right")
 
     plt.tight_layout()
     out = FIGURES_OUT_DIR / f"accuracy_pareto_N{num_bodies}_{distribution}.pdf"
@@ -419,8 +482,10 @@ def run_pareto_suite(num_bodies=20000, sample_size=2000, num_trials=5, distribut
 # =============================================================================
 # Suite 3: Dynamical Energy & Momentum Drift over (theta, dt)
 # =============================================================================
-def _measure_dynamical_drift(base_pos, base_vel, base_masses, E0, p0_norm,
-                             theta, substeps, diag_interval, n_checkpoints, spec):
+def _measure_dynamical_drift(
+    base_pos, base_vel, base_masses, E0, p0_norm,
+    theta, substeps, diag_interval, n_checkpoints, spec
+):
     """Advances one solver for T = n_checkpoints * diag_interval and evaluates exact E(t_k)."""
     pos = base_pos.copy()
     vel = base_vel.copy()
@@ -433,18 +498,16 @@ def _measure_dynamical_drift(base_pos, base_vel, base_masses, E0, p0_norm,
             min_x, min_y, size = compute_bounds(pos)
             if spec["builder"] == "bh2":
                 tree = create_quadtree_bh2(pos, masses, min_x, min_y, size)
-                accel, _ = get_accelerations_and_pe_bh2(tree, pos, masses, size, theta, G, SOFTENING)
+                accel, _ = get_accelerations_and_pe_bh2(
+                    tree, pos, masses, size, theta, G, SOFTENING
+                )
             else:
-                codes = (compute_morton_codes if spec["sfc"] == "morton"
-                         else compute_hilbert_codes)(pos, min_x, min_y, size)
+                codes = (
+                    compute_morton_codes if spec["sfc"] == "morton"
+                    else compute_hilbert_codes
+                )(pos, min_x, min_y, size)
                 pos, vel, masses, codes, _ = argsort_and_permute(pos, vel, masses, codes)
-                b = spec["builder"]
-                if b == "qt":
-                    tree = create_quadtree_sfc(pos, masses, codes, size, theta)
-                elif b == "bvh_quartile":
-                    tree = create_bvh_quartile_4ary(pos, masses, theta)
-                elif b == "bvh_sah":
-                    tree = create_bvh_sah_4ary(pos, masses, theta)
+                tree = _build_tree(pos, masses, codes, size, theta, spec)
                 accel, _ = get_accelerations_and_pe_preorder(tree, pos, masses, G, SOFTENING)
 
             step_symplectic_euler(pos, vel, accel, dt)
@@ -458,8 +521,10 @@ def _measure_dynamical_drift(base_pos, base_vel, base_masses, E0, p0_norm,
 
 
 def run_energy_surface_suite(num_bodies=500, distribution="bh_disk"):
-    print(f"\n[Suite 3] Dynamical Energy & Momentum Drift over (theta, dt) "
-          f"(N={num_bodies}, dist={distribution})")
+    print(
+        f"\n[Suite 3] Dynamical Energy & Momentum Drift over (theta, dt) "
+        f"(N={num_bodies}, dist={distribution})"
+    )
     diag_interval = 0.05
     n_checkpoints = 10  # T_total = 0.50
     substeps_arr = np.array([2, 3, 4, 6, 8, 12, 16, 25, 40, 60], dtype=np.int64)
@@ -498,23 +563,34 @@ def run_energy_surface_suite(num_bodies=500, distribution="bh_disk"):
     log_e = {k: np.log10(np.maximum(e_grids[k], 1e-16)) for k in keys}
     vmin = min(np.min(arr) for arr in log_e.values())
     vmax = max(np.max(arr) for arr in log_e.values())
-
-    fig, axes = plt.subplots(1, len(keys), figsize=(5.2 * len(keys), 4.8), sharey=True)
-    if len(keys) == 1:
-        axes = [axes]
     levels = np.linspace(vmin, vmax, 18)
 
-    for ax, k in zip(axes, keys):
+    if len(keys) == 4:
+        fig, axes_grid = plt.subplots(2, 2, figsize=(11.5, 8.8), sharex=True, sharey=True)
+        axes_flat = axes_grid.ravel()
+        bottom_axes = set(axes_grid[-1, :])
+        left_axes = set(axes_grid[:, 0])
+    else:
+        fig, axes_row = plt.subplots(1, len(keys), figsize=(5.2 * len(keys), 4.8), sharey=True)
+        axes_flat = [axes_row] if len(keys) == 1 else list(axes_row)
+        bottom_axes = set(axes_flat)
+        left_axes = {axes_flat[0]}
+
+    for ax, k in zip(axes_flat, keys):
         cf = ax.contourf(TH, LOG_DT, log_e[k], levels=levels, cmap=cm.viridis)
         cs = ax.contour(TH, LOG_DT, log_e[k], levels=8, colors="white", linewidths=0.75, alpha=0.85)
         ax.clabel(cs, inline=True, fontsize=8, fmt="%.1f")
         ax.axvline(1.0 / np.sqrt(2.0), color="crimson", ls="--", lw=1.2)
-        ax.set_xlabel(r"Opening angle $\theta$", fontsize=11)
         ax.set_title(SOLVERS[k]["label"], fontsize=12)
+        if ax in bottom_axes:
+            ax.set_xlabel(r"Opening angle $\theta$", fontsize=11)
+        if ax in left_axes:
+            ax.set_ylabel(r"$\log_{10}(\Delta t)$", fontsize=11)
 
-    axes[0].set_ylabel(r"$\log_{10}(\Delta t)$", fontsize=11)
-    fig.colorbar(cf, ax=axes, shrink=0.92, pad=0.02,
-                 label=r"$\log_{10}(\epsilon_{E,\mathrm{rms}})$")
+    fig.colorbar(
+        cf, ax=list(axes_flat), shrink=0.92, pad=0.02,
+        label=r"$\log_{10}(\epsilon_{E,\mathrm{rms}})$"
+    )
 
     out = FIGURES_OUT_DIR / f"accuracy_energy_contours_{distribution}.pdf"
     plt.savefig(out, bbox_inches="tight")

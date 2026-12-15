@@ -456,7 +456,7 @@ def refit_quadtree(tree, node_ranges, positions, masses):
 # 4. 4-ary Quartile BVH (5 columns, tight AABB side length, O(N) build)
 # ===========================================================================
 @njit
-def create_bvh_quartile_4ary(positions, masses, theta):
+def create_bvh_quartile_4ary(positions, masses, theta, use_bmax=False):
     """Build a balanced 4-ary BVH over SFC-sorted bodies in the shared 5-column pre-order layout."""
     num_bodies = len(positions)
     if num_bodies == 0:
@@ -514,14 +514,21 @@ def create_bvh_quartile_4ary(positions, masses, theta):
             aabb[p, 2] = min_y
             aabb[p, 3] = max_y
 
-            dx_box = max_x - min_x
-            dy_box = max_y - min_y
-            s_box = dx_box if dx_box > dy_box else dy_box
-
+            com_x = wx / total_mass
+            com_y = wy / total_mass
             tree[p, MASS_IDX] = total_mass
-            tree[p, COM_X_IDX] = wx / total_mass
-            tree[p, COM_Y_IDX] = wy / total_mass
-            tree[p, CRIT_R2_IDX] = s_box * s_box * inv_theta_sq
+            tree[p, COM_X_IDX] = com_x
+            tree[p, COM_Y_IDX] = com_y
+
+            if use_bmax:
+                rx = (com_x - min_x) if (com_x - min_x) > (max_x - com_x) else (max_x - com_x)
+                ry = (com_y - min_y) if (com_y - min_y) > (max_y - com_y) else (max_y - com_y)
+                tree[p, CRIT_R2_IDX] = (rx * rx + ry * ry) * inv_theta_sq
+            else:
+                dx_box = max_x - min_x
+                dy_box = max_y - min_y
+                s_box = dx_box if dx_box > dy_box else dy_box
+                tree[p, CRIT_R2_IDX] = s_box * s_box * inv_theta_sq
             continue
 
         node_idx = node_counter
