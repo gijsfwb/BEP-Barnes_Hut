@@ -500,6 +500,12 @@ Supported initial conditions (--ic):
   - "merger_headon"  : 20:1 unequal-mass Kuzmin merger, head-on (impact_param=0.0)
   - "merger_grazing" : 20:1 unequal-mass Kuzmin merger, grazing (impact_param=7.5)
 
+Solver selection (--solvers):
+  - "default"        : Curated per-suite solver sets (in_force / in_pareto / in_energy)
+  - "closed_hilbert" : Standard Hilbert vs. Closed Hilbert (QT + Quartile/SAH/SFC BVHs)
+  - "all"            : Every registered solver
+  - comma-separated  : Specific solver keys or menu indices (e.g. "hilbert_bvh_q,closed_hilbert_bvh_q")
+
 Sub-benchmarks (selectable via CLI flags or interactive prompt):
   --force   : Instantaneous force & PE error vs. theta (exact O(N^2) ref)
   --pareto  : Accuracy (RMS & 99th-pct) vs. runtime Pareto frontier (subsampled exact ref)
@@ -534,6 +540,11 @@ from nbody.trees import (
     create_quadtree_bh2,
     create_quadtree_sfc,
 )
+
+try:
+    from nbody.sfc import compute_closed_hilbert_codes
+except ImportError:
+    compute_closed_hilbert_codes = None
 
 try:
     from nbody.trees import create_bvh_sfc_4ary
@@ -582,9 +593,9 @@ SOLVERS = {
         "color": "0.35",
         "marker": "x",
         "ls": "--",
-        "in_force": False,   # Verified equivalent to morton_qt at startup
+        "in_force": False,
         "in_pareto": True,
-        "in_energy": False,  # Identical trajectory to morton_qt
+        "in_energy": False,
     },
     "morton_qt": {
         "label": "Morton Quadtree",
@@ -604,7 +615,7 @@ SOLVERS = {
         "color": "C1",
         "marker": "s",
         "ls": "-",
-        "in_force": False,   # Identical spatial partition to morton_qt
+        "in_force": False,
         "in_pareto": True,
         "in_energy": False,
     },
@@ -651,7 +662,7 @@ if create_bvh_sfc_4ary is not None:
         "color": "teal",
         "marker": "P",
         "ls": "--",
-        "in_force": False,   # Verified identical to hilbert_bvh_sfc at startup
+        "in_force": False,
         "in_pareto": True,
         "in_energy": False,
     }
@@ -666,6 +677,124 @@ if create_bvh_sfc_4ary is not None:
         "in_pareto": True,
         "in_energy": True,
     }
+
+if compute_closed_hilbert_codes is not None:
+    SOLVERS["closed_hilbert_qt"] = {
+        "label": "Closed Hilbert Quadtree",
+        "sfc": "closed_hilbert",
+        "builder": "qt",
+        "color": "saddlebrown",
+        "marker": "s",
+        "ls": ":",
+        "in_force": False,
+        "in_pareto": False,
+        "in_energy": False,
+    }
+    SOLVERS["closed_hilbert_bvh_q"] = {
+        "label": "Closed Hilbert 4-ary Quartile BVH",
+        "sfc": "closed_hilbert",
+        "builder": "bvh_quartile",
+        "color": "mediumvioletred",
+        "marker": "v",
+        "ls": "-.",
+        "in_force": False,
+        "in_pareto": False,
+        "in_energy": False,
+    }
+    SOLVERS["closed_hilbert_bvh_sah"] = {
+        "label": "Closed Hilbert 4-ary 1D-SAH BVH",
+        "sfc": "closed_hilbert",
+        "builder": "bvh_sah",
+        "color": "chocolate",
+        "marker": "D",
+        "ls": "-.",
+        "in_force": False,
+        "in_pareto": False,
+        "in_energy": False,
+    }
+    if create_bvh_sfc_4ary is not None:
+        SOLVERS["closed_hilbert_bvh_sfc"] = {
+            "label": "Closed Hilbert 4-ary SFC-BVH",
+            "sfc": "closed_hilbert",
+            "builder": "bvh_sfc",
+            "color": "olive",
+            "marker": "*",
+            "ls": "-.",
+            "in_force": False,
+            "in_pareto": False,
+            "in_energy": False,
+        }
+
+
+def resolve_solver_selection(raw_spec):
+    """Parse solver selection string into a list of solver keys (or None for per-suite defaults).
+
+    Accepts:
+      - None / "" / "default" : use per-suite flags (in_force / in_pareto / in_energy)
+      - "all"                 : all registered solvers
+      - "closed_hilbert"      : standard Hilbert vs. closed Hilbert preset
+      - comma-separated list of solver keys and/or 1-based menu indices
+    """
+    if raw_spec is None:
+        return None
+    cleaned = raw_spec.strip()
+    if not cleaned or cleaned.lower() == "default":
+        return None
+
+    all_keys = list(SOLVERS.keys())
+    low = cleaned.lower()
+
+    if low == "all":
+        return all_keys
+
+    if low == "closed_hilbert":
+        if compute_closed_hilbert_codes is None:
+            raise ValueError(
+                "compute_closed_hilbert_codes not found in nbody/sfc.py; "
+                "cannot use 'closed_hilbert' preset."
+            )
+        candidates = [
+            "hilbert_qt",
+            "hilbert_bvh_q",
+            "closed_hilbert_bvh_q",
+            "hilbert_bvh_sah",
+            "closed_hilbert_bvh_sah",
+            "hilbert_bvh_sfc",
+            "closed_hilbert_bvh_sfc",
+        ]
+        return [k for k in candidates if k in SOLVERS]
+
+    selected = []
+    for token in cleaned.split(","):
+        tok = token.strip()
+        if not tok:
+            continue
+        if tok.isdigit():
+            idx = int(tok)
+            if not (1 <= idx <= len(all_keys)):
+                raise ValueError(f"Solver index {idx} out of range 1..{len(all_keys)}.")
+            key = all_keys[idx - 1]
+        elif tok in SOLVERS:
+            key = tok
+        else:
+            raise ValueError(f"Unknown solver {tok!r}. Available: {all_keys}")
+        if key not in selected:
+            selected.append(key)
+
+    if not selected:
+        raise ValueError("No valid solvers selected.")
+    return selected
+
+
+def _keys_for_suite(selected_solvers, flag_name):
+    """Return active solver keys for a suite."""
+    if selected_solvers is not None:
+        return list(selected_solvers)
+    return [k for k, v in SOLVERS.items() if v[flag_name]]
+
+
+def _suffix(ic, tag):
+    return f"{ic}_{tag}" if tag else ic
 
 
 # =============================================================================
@@ -790,8 +919,19 @@ def compute_exact_energy(pos, vel, masses, halo_params=None):
 
 
 # =============================================================================
-# Unified Tree Builder & Timing Adapter
+# Unified SFC, Tree Builder & Timing Adapters
 # =============================================================================
+def _compute_sfc_codes(sfc_name, pos, min_x, min_y, size):
+    """Dispatch to the configured 62-bit SFC key generator."""
+    if sfc_name == "morton":
+        return compute_morton_codes(pos, min_x, min_y, size)
+    if sfc_name == "hilbert":
+        return compute_hilbert_codes(pos, min_x, min_y, size)
+    if sfc_name == "closed_hilbert" and compute_closed_hilbert_codes is not None:
+        return compute_closed_hilbert_codes(pos, min_x, min_y, size)
+    raise ValueError(f"Unknown or unavailable SFC: {sfc_name!r}")
+
+
 def _build_tree(p_s, m_s, c_s, size, theta, spec):
     """Dispatch to the configured pre-order tree builder."""
     b = spec["builder"]
@@ -809,7 +949,7 @@ def _build_tree(p_s, m_s, c_s, size, theta, spec):
         return create_bvh_sah_4ary(p_s, m_s, theta)
     if b == "bvh_sfc" and create_bvh_sfc_4ary is not None:
         return create_bvh_sfc_4ary(p_s, m_s, c_s, theta, use_bmax=use_bmax)
-    raise ValueError(f"Unknown builder: {b!r}")
+    raise ValueError(f"Unknown or unavailable builder: {b!r}")
 
 
 def _build_and_eval(pos, vel, masses, theta, spec, return_orig_order=True):
@@ -827,13 +967,7 @@ def _build_and_eval(pos, vel, masses, theta, spec, return_orig_order=True):
         t_tr1 = time.perf_counter()
         return acc, pe, (t_tr1 - t0), (t_tr1 - t_tr0)
 
-    if spec["sfc"] == "morton":
-        codes = compute_morton_codes(pos, min_x, min_y, size)
-    elif spec["sfc"] == "hilbert":
-        codes = compute_hilbert_codes(pos, min_x, min_y, size)
-    else:
-        raise ValueError(f"Unknown SFC: {spec['sfc']!r}")
-
+    codes = _compute_sfc_codes(spec["sfc"], pos, min_x, min_y, size)
     p_s, _, m_s, c_s, order = argsort_and_permute(pos, vel, masses, codes)
     tree = _build_tree(p_s, m_s, c_s, size, theta, spec)
 
@@ -851,8 +985,9 @@ def _build_and_eval(pos, vel, masses, theta, spec, return_orig_order=True):
     return acc_orig, pe, t_total, t_trav
 
 
-def warmup_and_verify():
-    """Compiles all Numba kernels and checks BF subset + dyadic tree equivalences."""
+def warmup_and_verify(active_keys=None):
+    """Compiles active Numba kernels and checks BF-subset + dyadic equivalences."""
+    keys_to_warm = list(active_keys) if active_keys is not None else list(SOLVERS.keys())
     pos, vel, masses, _ = build_initial_condition("black_hole", 128, seed=42)
     idx_all = np.arange(len(masses), dtype=np.int64)
     a_bf, _ = get_accelerations_and_pe_bf(pos, masses, G, SOFTENING)
@@ -863,33 +998,48 @@ def warmup_and_verify():
     assert sub_err < 1e-13, f"Subset BF kernel mismatch: {sub_err:.3e}"
 
     accs = {}
-    for key, spec in SOLVERS.items():
-        accs[key], _, _, _ = _build_and_eval(pos, vel, masses, 0.5, spec)
+    for key in keys_to_warm:
+        accs[key], _, _, _ = _build_and_eval(pos, vel, masses, 0.5, SOLVERS[key])
 
-    norm_bh2 = np.linalg.norm(accs["bh2"], axis=1)
-    d_morton = np.max(np.linalg.norm(accs["morton_qt"] - accs["bh2"], axis=1) / norm_bh2)
-    d_hilbert = np.max(np.linalg.norm(accs["hilbert_qt"] - accs["bh2"], axis=1) / norm_bh2)
+    parts = [f"Warmup OK ({len(keys_to_warm)} solvers) | BF-subset err={sub_err:.2e}"]
 
-    msg = (
-        f"Warmup OK | BF-subset err={sub_err:.2e} | "
-        f"QT vs BH2: Morton={d_morton:.2e}, Hilbert={d_hilbert:.2e}"
-    )
-    if "morton_bvh_sfc" in accs and "hilbert_bvh_sfc" in accs:
-        norm_sfc = np.linalg.norm(accs["hilbert_bvh_sfc"], axis=1)
-        d_sfc = np.max(
-            np.linalg.norm(accs["morton_bvh_sfc"] - accs["hilbert_bvh_sfc"], axis=1) / norm_sfc
-        )
-        msg += f" | SFC-BVH M vs H={d_sfc:.2e}"
-    print(msg)
+    # Verify dyadic quadtree equivalence across whichever QT variants are active
+    qt_keys = [k for k in ("bh2", "morton_qt", "hilbert_qt", "closed_hilbert_qt") if k in accs]
+    if len(qt_keys) >= 2:
+        ref = accs[qt_keys[0]]
+        ref_norm = np.linalg.norm(ref, axis=1)
+        diffs = [
+            f"{k}={np.max(np.linalg.norm(accs[k] - ref, axis=1) / ref_norm):.2e}"
+            for k in qt_keys[1:]
+        ]
+        parts.append(f"QT vs {qt_keys[0]}: " + ", ".join(diffs))
+
+    # Verify dyadic SFC-BVH equivalence across whichever SFC-BVH curves are active
+    sfc_bvh_keys = [
+        k for k in ("hilbert_bvh_sfc", "morton_bvh_sfc", "closed_hilbert_bvh_sfc") if k in accs
+    ]
+    if len(sfc_bvh_keys) >= 2:
+        ref = accs[sfc_bvh_keys[0]]
+        ref_norm = np.linalg.norm(ref, axis=1)
+        diffs = [
+            f"{k}={np.max(np.linalg.norm(accs[k] - ref, axis=1) / ref_norm):.2e}"
+            for k in sfc_bvh_keys[1:]
+        ]
+        parts.append(f"SFC-BVH vs {sfc_bvh_keys[0]}: " + ", ".join(diffs))
+
+    print(" | ".join(parts))
 
 
 # =============================================================================
 # Suite 1: Static Force Error vs. Theta
 # =============================================================================
-def run_force_error_suite(num_bodies=2000, ic="black_hole", seed=42):
+def run_force_error_suite(
+    num_bodies=2000, ic="black_hole", selected_solvers=None, tag="", seed=42
+):
     ic = canonical_ic_name(ic)
     ic_label = IC_DISPLAY_NAMES[ic]
-    print(f"\n[Suite 1] Static Force Error vs. theta (N={num_bodies:,}, ic={ic})")
+    keys = _keys_for_suite(selected_solvers, "in_force")
+    print(f"\n[Suite 1] Static Force Error vs. theta (N={num_bodies:,}, ic={ic}, solvers={keys})")
 
     theta_vals = np.linspace(0.05, 1.25, 45)
     pos, vel, masses, _ = build_initial_condition(ic, num_bodies, seed=seed)
@@ -897,7 +1047,6 @@ def run_force_error_suite(num_bodies=2000, ic="black_hole", seed=42):
     a_exact, pe_exact = get_accelerations_and_pe_bf(pos, masses, G, SOFTENING)
     a_exact_norm = np.linalg.norm(a_exact, axis=1)
 
-    keys = [k for k, v in SOLVERS.items() if v["in_force"]]
     results = {
         k: {m: np.empty(len(theta_vals)) for m in ("rms", "p99", "max", "pe")}
         for k in keys
@@ -912,11 +1061,12 @@ def run_force_error_suite(num_bodies=2000, ic="black_hole", seed=42):
             results[k]["max"][i] = np.max(rel)
             results[k]["pe"][i] = abs(pe_app - pe_exact) / abs(pe_exact)
 
-    save_dict = {"theta": theta_vals, "N": num_bodies}
+    sfx = _suffix(ic, tag)
+    save_dict = {"theta": theta_vals, "N": num_bodies, "solvers": np.array(keys)}
     for k in keys:
         for m, arr in results[k].items():
             save_dict[f"{k}_{m}"] = arr
-    np.savez(FIGURES_OUT_DIR / f"accuracy_force_{ic}.npz", **save_dict)
+    np.savez(FIGURES_OUT_DIR / f"accuracy_force_{sfx}.npz", **save_dict)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.2), sharex=True)
     for k in keys:
@@ -930,9 +1080,10 @@ def run_force_error_suite(num_bodies=2000, ic="black_hole", seed=42):
             lw=1.8, label=s["label"],
         )
 
+    anchor_key = "morton_qt" if "morton_qt" in keys else keys[0]
     ref_mask = (theta_vals >= 0.10) & (theta_vals <= 0.65)
     anch = np.argmin(np.abs(theta_vals - 0.35))
-    ref_curve = results["morton_qt"]["rms"][anch] * (theta_vals[ref_mask] / theta_vals[anch]) ** 2
+    ref_curve = results[anchor_key]["rms"][anch] * (theta_vals[ref_mask] / theta_vals[anch]) ** 2
     ax1.semilogy(theta_vals[ref_mask], ref_curve, ":", color="black", lw=1.4, label=r"$\propto \theta^2$")
 
     theta_crit = 1.0 / np.sqrt(2.0)
@@ -946,14 +1097,14 @@ def run_force_error_suite(num_bodies=2000, ic="black_hole", seed=42):
 
     ax1.set_ylabel(r"RMS relative force error $\epsilon_{\mathrm{RMS}}$", fontsize=11.5)
     ax1.set_title(rf"RMS Force Error ($N={num_bodies:,}$, {ic_label})", fontsize=12.5)
-    ax1.legend(fontsize=8.6, loc="lower right")
+    ax1.legend(fontsize=8.4, loc="lower right")
 
     ax2.set_ylabel(r"99th-percentile relative force error $\epsilon_{99\%}$", fontsize=11.5)
     ax2.set_title(rf"99th-Percentile Force Error ($N={num_bodies:,}$, {ic_label})", fontsize=12.5)
-    ax2.legend(fontsize=8.6, loc="lower right")
+    ax2.legend(fontsize=8.4, loc="lower right")
 
     plt.tight_layout()
-    out = FIGURES_OUT_DIR / f"accuracy_force_vs_theta_{ic}.pdf"
+    out = FIGURES_OUT_DIR / f"accuracy_force_vs_theta_{sfx}.pdf"
     plt.savefig(out, bbox_inches="tight")
     print(f"  Saved {out}")
 
@@ -962,18 +1113,26 @@ def run_force_error_suite(num_bodies=2000, ic="black_hole", seed=42):
 # Suite 2: Force Error vs. Performance (Pareto Frontier)
 # =============================================================================
 def run_pareto_suite(
-    num_bodies=20000, sample_size=2000, num_trials=None, ic="black_hole", seed=42
+    num_bodies=20000,
+    sample_size=2000,
+    num_trials=None,
+    ic="black_hole",
+    selected_solvers=None,
+    tag="",
+    seed=42,
 ):
     ic = canonical_ic_name(ic)
     ic_label = IC_DISPLAY_NAMES[ic]
-    keys = [k for k, v in SOLVERS.items() if v["in_pareto"]]
+    keys = _keys_for_suite(selected_solvers, "in_pareto")
     if num_trials is None:
-        num_trials = len(keys)
+        # Smallest multiple of len(keys) that gives >= 5 trials for stable medians
+        k_len = len(keys)
+        num_trials = k_len * max(1, (5 + k_len - 1) // k_len)
 
     print(
         f"\n[Suite 2] Pareto Frontier: Error vs. Runtime "
         f"(N={num_bodies:,}, M_ref={min(sample_size, num_bodies):,}, "
-        f"trials={num_trials}, ic={ic})"
+        f"trials={num_trials}, ic={ic}, solvers={keys})"
     )
 
     theta_vals = np.array([
@@ -1005,7 +1164,7 @@ def run_pareto_suite(
     # Cyclic Latin-square execution orders cancel thermal / CPU-boost drift
     orders = [keys[r:] + keys[:r] for r in range(len(keys))]
 
-    print(f"{'theta':>6} | " + " | ".join(f"{k[:12]:>12} (ms/err)" for k in keys))
+    print(f"{'theta':>6} | " + " | ".join(f"{k[:13]:>13} (ms/err)" for k in keys))
     for i, th in enumerate(theta_vals):
         full_samples = {k: [] for k in keys}
         trav_samples = {k: [] for k in keys}
@@ -1031,13 +1190,19 @@ def run_pareto_suite(
             row_parts.append(f"{t_full_med[k][i]:5.1f}/{rms_err[k][i]:.1e}")
         print(f"{th:6.2f} | " + " | ".join(row_parts))
 
-    save_dict = {"theta": theta_vals, "N": num_bodies, "M_ref": len(sample_idx)}
+    sfx = _suffix(ic, tag)
+    save_dict = {
+        "theta": theta_vals,
+        "N": num_bodies,
+        "M_ref": len(sample_idx),
+        "solvers": np.array(keys),
+    }
     for k in keys:
         save_dict[f"{k}_rms"] = rms_err[k]
         save_dict[f"{k}_p99"] = p99_err[k]
         save_dict[f"{k}_t_full_ms"] = t_full_med[k]
         save_dict[f"{k}_t_trav_ms"] = t_trav_med[k]
-    np.savez(FIGURES_OUT_DIR / f"accuracy_pareto_N{num_bodies}_{ic}.npz", **save_dict)
+    np.savez(FIGURES_OUT_DIR / f"accuracy_pareto_N{num_bodies}_{sfx}.npz", **save_dict)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.4))
     for k in keys:
@@ -1051,12 +1216,14 @@ def run_pareto_suite(
             ls=s["ls"], ms=4.5, lw=1.6, label=s["label"],
         )
 
+    anchor_key = "morton_qt" if "morton_qt" in keys else keys[0]
+    anchor_color = SOLVERS[anchor_key]["color"]
     for target_th in (0.25, 0.50, 0.80):
         idx = np.argmin(np.abs(theta_vals - target_th))
         ax1.annotate(
             rf"$\theta={theta_vals[idx]:.2f}$",
-            xy=(t_full_med["morton_qt"][idx], rms_err["morton_qt"][idx]),
-            xytext=(6, 4), textcoords="offset points", fontsize=8.5, color="C0",
+            xy=(t_full_med[anchor_key][idx], rms_err[anchor_key][idx]),
+            xytext=(6, 4), textcoords="offset points", fontsize=8.5, color=anchor_color,
         )
 
     for ax, title, ylabel in [
@@ -1075,10 +1242,10 @@ def run_pareto_suite(
         ax.set_ylabel(ylabel, fontsize=11.5)
         ax.set_title(title, fontsize=12.0)
         ax.grid(True, which="both", ls="--", alpha=0.4)
-        ax.legend(fontsize=8.3, loc="upper right")
+        ax.legend(fontsize=8.1, loc="upper right")
 
     plt.tight_layout()
-    out = FIGURES_OUT_DIR / f"accuracy_pareto_N{num_bodies}_{ic}.pdf"
+    out = FIGURES_OUT_DIR / f"accuracy_pareto_N{num_bodies}_{sfx}.pdf"
     plt.savefig(out, bbox_inches="tight")
     print(f"  Saved {out}")
 
@@ -1106,9 +1273,7 @@ def _measure_dynamical_drift(
                     tree, pos, masses, size, theta, G, SOFTENING
                 )
             else:
-                codes = (
-                    compute_morton_codes if spec["sfc"] == "morton" else compute_hilbert_codes
-                )(pos, min_x, min_y, size)
+                codes = _compute_sfc_codes(spec["sfc"], pos, min_x, min_y, size)
                 pos, vel, masses, codes, _ = argsort_and_permute(pos, vel, masses, codes)
                 tree = _build_tree(pos, masses, codes, size, theta, spec)
                 accel, _ = get_accelerations_and_pe_preorder(tree, pos, masses, G, SOFTENING)
@@ -1128,12 +1293,15 @@ def _measure_dynamical_drift(
     return float(np.sqrt(np.mean(sq_rel_e))), float(p_end / max(p0_norm, 1e-30))
 
 
-def run_energy_surface_suite(num_bodies=500, ic="black_hole", seed=42):
+def run_energy_surface_suite(
+    num_bodies=500, ic="black_hole", selected_solvers=None, tag="", seed=42
+):
     ic = canonical_ic_name(ic)
     ic_label = IC_DISPLAY_NAMES[ic]
+    keys = _keys_for_suite(selected_solvers, "in_energy")
     print(
         f"\n[Suite 3] Dynamical Energy & Momentum Drift over (theta, dt) "
-        f"(N={num_bodies:,}, ic={ic})"
+        f"(N={num_bodies:,}, ic={ic}, solvers={keys})"
     )
 
     diag_interval = 0.05
@@ -1148,7 +1316,6 @@ def run_energy_surface_suite(num_bodies=500, ic="black_hole", seed=42):
     E0 = compute_exact_energy(base_pos, base_vel, base_masses, halo_params=halo_params)
     p0_norm = float(np.sum(base_masses * np.linalg.norm(base_vel, axis=1)))
 
-    keys = [k for k, v in SOLVERS.items() if v["in_energy"]]
     e_grids = {k: np.empty((len(dt_vals), len(theta_vals))) for k in keys}
     p_grids = {k: np.empty((len(dt_vals), len(theta_vals))) for k in keys}
 
@@ -1164,11 +1331,17 @@ def run_energy_surface_suite(num_bodies=500, ic="black_hole", seed=42):
                 p_grids[k][i, j] = p_rel
         print(f"  Completed {k} in {time.perf_counter() - t0:.1f} s")
 
-    save_dict = {"theta": theta_vals, "dt": dt_vals, "N": num_bodies}
+    sfx = _suffix(ic, tag)
+    save_dict = {
+        "theta": theta_vals,
+        "dt": dt_vals,
+        "N": num_bodies,
+        "solvers": np.array(keys),
+    }
     for k in keys:
         save_dict[f"{k}_energy_rms"] = e_grids[k]
         save_dict[f"{k}_momentum_rel"] = p_grids[k]
-    np.savez(FIGURES_OUT_DIR / f"accuracy_energy_grid_{ic}.npz", **save_dict)
+    np.savez(FIGURES_OUT_DIR / f"accuracy_energy_grid_{sfx}.npz", **save_dict)
 
     TH, LOG_DT = np.meshgrid(theta_vals, np.log10(dt_vals))
     log_e = {k: np.log10(np.maximum(e_grids[k], 1e-16)) for k in keys}
@@ -1176,40 +1349,56 @@ def run_energy_surface_suite(num_bodies=500, ic="black_hole", seed=42):
     vmax = max(np.max(arr) for arr in log_e.values())
     levels = np.linspace(vmin, vmax, 18)
 
-    if len(keys) == 4:
-        fig, axes_2d = plt.subplots(2, 2, figsize=(10.8, 8.6), sharex=True, sharey=True)
-        axes = axes_2d.ravel()
-        bottom_axes = axes_2d[1, :]
-        left_axes = axes_2d[:, 0]
+    n_sol = len(keys)
+    if n_sol <= 3:
+        nrows, ncols = 1, n_sol
+        figsize = (5.2 * ncols, 4.8)
+    elif n_sol == 4:
+        nrows, ncols = 2, 2
+        figsize = (10.8, 8.6)
     else:
-        fig, axes_raw = plt.subplots(1, len(keys), figsize=(5.2 * len(keys), 4.8), sharey=True)
-        axes = [axes_raw] if len(keys) == 1 else list(axes_raw)
-        bottom_axes = axes
-        left_axes = [axes[0]]
+        ncols = 3
+        nrows = (n_sol + ncols - 1) // ncols
+        figsize = (14.4, 4.4 * nrows)
+
+    fig, axes_2d = plt.subplots(
+        nrows, ncols, figsize=figsize, sharex=True, sharey=True, squeeze=False
+    )
+    axes_flat = axes_2d.ravel()
 
     cf = None
-    for ax, k in zip(axes, keys):
+    for idx, k in enumerate(keys):
+        ax = axes_flat[idx]
         cf = ax.contourf(TH, LOG_DT, log_e[k], levels=levels, cmap=cm.viridis)
         cs = ax.contour(TH, LOG_DT, log_e[k], levels=8, colors="white", linewidths=0.75, alpha=0.85)
         ax.clabel(cs, inline=True, fontsize=8, fmt="%.1f")
         ax.axvline(1.0 / np.sqrt(2.0), color="crimson", ls="--", lw=1.2)
-        ax.set_title(SOLVERS[k]["label"], fontsize=12)
+        ax.set_title(SOLVERS[k]["label"], fontsize=11.5)
 
-    for ax in bottom_axes:
-        ax.set_xlabel(r"Opening angle $\theta$", fontsize=11)
-    for ax in left_axes:
-        ax.set_ylabel(r"$\log_{10}(\Delta t)$", fontsize=11)
+    for idx in range(n_sol, nrows * ncols):
+        axes_flat[idx].set_visible(False)
+
+    # Label left column and bottom-most visible panel in each column
+    for r in range(nrows):
+        if r * ncols < n_sol:
+            axes_2d[r, 0].set_ylabel(r"$\log_{10}(\Delta t)$", fontsize=11)
+    for c in range(ncols):
+        for r in range(nrows - 1, -1, -1):
+            if r * ncols + c < n_sol:
+                axes_2d[r, c].set_xlabel(r"Opening angle $\theta$", fontsize=11)
+                axes_2d[r, c].tick_params(labelbottom=True)
+                break
 
     fig.suptitle(
         rf"Dynamical RMS Energy Drift ($N={num_bodies:,}$, $T=0.50$, {ic_label})",
         fontsize=13,
         y=0.98,
     )
-    fig.subplots_adjust(right=0.88, top=0.91, wspace=0.12, hspace=0.18)
-    cbar_ax = fig.add_axes([0.90, 0.12, 0.022, 0.78])
+    fig.subplots_adjust(right=0.88, top=0.90, wspace=0.14, hspace=0.22)
+    cbar_ax = fig.add_axes([0.90, 0.12, 0.022, 0.76])
     fig.colorbar(cf, cax=cbar_ax, label=r"$\log_{10}(\epsilon_{E,\mathrm{rms}})$")
 
-    out = FIGURES_OUT_DIR / f"accuracy_energy_contours_{ic}.pdf"
+    out = FIGURES_OUT_DIR / f"accuracy_energy_contours_{sfx}.pdf"
     plt.savefig(out, bbox_inches="tight")
     print(f"  Saved {out}")
 
@@ -1231,7 +1420,15 @@ def _prompt_interactive():
     else:
         ic = canonical_ic_name(raw_ic)
 
-    print("Suites: all | force | pareto | energy (comma-separated allowed)")
+    print("\nAvailable solvers:")
+    all_keys = list(SOLVERS.keys())
+    for idx, k in enumerate(all_keys, start=1):
+        print(f"  [{idx:2d}] {k:<23} - {SOLVERS[k]['label']}")
+    print("Presets: default | closed_hilbert | all  (or comma-separated indices/names)")
+    raw_solvers = input("Select solvers [default=default]: ").strip()
+    selected_solvers = resolve_solver_selection(raw_solvers)
+
+    print("\nSuites: all | force | pareto | energy (comma-separated allowed)")
     raw_suites = input("Run suites [default=all]: ").strip().lower()
     if not raw_suites or raw_suites == "all":
         run_force = run_pareto = run_energy = True
@@ -1258,13 +1455,24 @@ def _prompt_interactive():
         if raw:
             energy_n = int(raw)
 
-    return ic, run_force, run_pareto, run_energy, force_n, pareto_n, energy_n
+    default_tag = "closed_hilbert" if raw_solvers.lower() == "closed_hilbert" else ""
+    prompt_tag = f"Output filename tag [default={default_tag or 'none'}]: "
+    raw_tag = input(prompt_tag).strip()
+    tag = raw_tag if raw_tag else default_tag
+
+    return ic, selected_solvers, run_force, run_pareto, run_energy, force_n, pareto_n, energy_n, tag
 
 
 if __name__ == "__main__":
     all_ic_inputs = list(IC_CHOICES) + list(IC_ALIASES.keys())
     parser = argparse.ArgumentParser(description="Unified Barnes-Hut / BVH accuracy suite.")
     parser.add_argument("--ic", "--dist", dest="ic", choices=all_ic_inputs, default="black_hole")
+    parser.add_argument(
+        "--solvers",
+        default="default",
+        help="Solver preset ('default', 'closed_hilbert', 'all') or comma-separated keys/indices.",
+    )
+    parser.add_argument("--tag", default="", help="Optional suffix appended to output filenames.")
     parser.add_argument("--force", action="store_true", help="Run Suite 1 (force error vs theta)")
     parser.add_argument("--pareto", action="store_true", help="Run Suite 2 (error vs runtime Pareto)")
     parser.add_argument("--energy", action="store_true", help="Run Suite 3 ((theta, dt) energy grid)")
@@ -1276,16 +1484,21 @@ if __name__ == "__main__":
 
     if len(sys.argv) == 1:
         try:
-            ic, do_force, do_pareto, do_energy, force_n, pareto_n, energy_n = _prompt_interactive()
+            (
+                ic, selected_solvers, do_force, do_pareto, do_energy,
+                force_n, pareto_n, energy_n, tag,
+            ) = _prompt_interactive()
             pareto_sample = 2000
             seed = 42
         except EOFError:
             ic = "black_hole"
+            selected_solvers = None
             do_force = do_pareto = do_energy = True
-            force_n, pareto_n, pareto_sample, energy_n, seed = 2000, 20000, 2000, 500, 42
+            force_n, pareto_n, pareto_sample, energy_n, seed, tag = 2000, 20000, 2000, 500, 42, ""
     else:
         args = parser.parse_args()
         ic = canonical_ic_name(args.ic)
+        selected_solvers = resolve_solver_selection(args.solvers)
         run_all = not (args.force or args.pareto or args.energy)
         do_force = run_all or args.force
         do_pareto = run_all or args.pareto
@@ -1295,17 +1508,39 @@ if __name__ == "__main__":
         pareto_sample = args.pareto_sample
         energy_n = args.energy_n
         seed = args.seed
+        tag = args.tag
 
-    warmup_and_verify()
+    # Collect union of solvers actually needed across selected suites for JIT warm-up
+    active_union = []
+    for do_flag, suite_flag in (
+        (do_force, "in_force"),
+        (do_pareto, "in_pareto"),
+        (do_energy, "in_energy"),
+    ):
+        if do_flag:
+            for k in _keys_for_suite(selected_solvers, suite_flag):
+                if k not in active_union:
+                    active_union.append(k)
+
+    warmup_and_verify(active_keys=active_union)
 
     if do_force:
-        run_force_error_suite(num_bodies=force_n, ic=ic, seed=seed)
+        run_force_error_suite(
+            num_bodies=force_n, ic=ic, selected_solvers=selected_solvers, tag=tag, seed=seed
+        )
     if do_pareto:
         run_pareto_suite(
-            num_bodies=pareto_n, sample_size=pareto_sample, ic=ic, seed=seed
+            num_bodies=pareto_n,
+            sample_size=pareto_sample,
+            ic=ic,
+            selected_solvers=selected_solvers,
+            tag=tag,
+            seed=seed,
         )
     if do_energy:
-        run_energy_surface_suite(num_bodies=energy_n, ic=ic, seed=seed)
+        run_energy_surface_suite(
+            num_bodies=energy_n, ic=ic, selected_solvers=selected_solvers, tag=tag, seed=seed
+        )
 
     plt.show()
 
